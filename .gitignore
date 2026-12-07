@@ -22,6 +22,9 @@ doc/health/TRIAGE.md
 doc/health/last_gates.json
 .DS_Store
 
+# 模板手工备份（带时间戳的 .bak 不入库）
+tpl/*.bak.*.xlsx
+
 # 编辑器 / 工具
 .idea/
 .vscode/
