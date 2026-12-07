@@ -98,13 +98,16 @@ input:focus, select:focus { border-color: var(--green-2); box-shadow: 0 0 0 3px 
 .plot-delete { border: 0; padding: 4px 2px; color: var(--red); background: none; font-size: 11px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .plot-cell { white-space: nowrap; }
 .plot-cell .plot-chip { min-width: 30px; min-height: 28px; padding: 2px 8px; font-size: 12px; }
-.summary-strip { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1px; margin-bottom: 16px; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--line); }
-.summary-strip > div { padding: 13px 16px; background: #fff; }
+.summary-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 1px; margin-bottom: 8px; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--line); }
+.summary-strip > div { padding: 12px 13px; background: #fff; }
 .summary-strip span, .summary-strip small { color: var(--muted); font-size: 11px; }
 .summary-strip strong { display: inline-block; margin: 4px 5px 0 0; color: var(--green); font-size: 22px; font-variant-numeric: tabular-nums; }
 .summary-strip .accent { background: #fbf6ed; }
 .summary-strip .accent strong { color: var(--amber); font-size: 19px; }
 .summary-strip .accent span { color: #8c6c43; }
+.summary-composition { display: flex; align-items: baseline; flex-wrap: wrap; gap: 9px; margin-bottom: 16px; padding: 11px 16px; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
+.summary-composition span, .summary-composition small { color: var(--muted); font-size: 11px; }
+.summary-composition strong { color: var(--green); font-size: 18px; font-variant-numeric: tabular-nums; }
 .survey-card { overflow: hidden; }
 .card-heading { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 17px 19px; }
 .card-heading.compact { align-items: flex-start; padding: 0 0 15px; }
@@ -159,6 +162,7 @@ input:focus, select:focus { border-color: var(--green-2); box-shadow: 0 0 0 3px 
   .filter-grid { grid-template-columns: repeat(3, 1fr); }
   .search-field { grid-column: span 2; }
   .summary-strip { grid-template-columns: repeat(3, 1fr); }
+  .summary-strip > div:last-child { grid-column: span 2; }
   .tools-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 680px) {
@@ -176,9 +180,11 @@ input:focus, select:focus { border-color: var(--green-2); box-shadow: 0 0 0 3px 
   .plot-bar-main { justify-content: flex-start; }
   .plot-bar-side { width: 100%; justify-content: space-between; }
   .summary-strip { grid-template-columns: 1fr 1fr; }
-  .summary-strip > div { padding: 11px 12px; }
+  .summary-strip > div { padding: 9px 12px; }
   .summary-strip > div:last-child { grid-column: span 2; }
-  .summary-strip strong { font-size: 19px; }
+  .summary-strip span, .summary-strip small { font-size: 10px; }
+  .summary-strip strong { font-size: 17px; margin-top: 2px; }
+  .summary-strip .accent strong { font-size: 16px; }
   .card-heading { align-items: flex-start; flex-direction: column; padding: 14px; }
   .species-chips { justify-content: flex-start; }
   .tools-grid { display: block; }

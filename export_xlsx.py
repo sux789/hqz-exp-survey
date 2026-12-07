@@ -187,8 +187,15 @@ def _sheet_for(wb, sub, schema, filename, used):
         ("平均胸径", round(summary["average_dbh"], 2), "cm"),
         ("每公顷株数", summary["per_hectare_count"], "株/hm²"),
         ("每公顷蓄积", summary["per_hectare_volume"], "m³/hm²"),
+        ("作业后每亩株数", summary["per_mu_count_after"], "株/亩"),
+        ("株数强度", summary["count_intensity"], "%"),
+        ("蓄积强度", summary["volume_intensity"], "%"),
         ("采伐株数", summary["cut_count"], "株"),
-        ("采伐蓄积", summary["cut_volume"], "m³"),
+        # 样地实测口径：Σ(采伐株数 × 单株材积)；与蓄积强度同源，可勾稽
+        ("采伐蓄积（样地实测）", summary["plot_cut_volume"], "m³"),
+        # 工作簿样地表按径阶株数拟合的简化公式，样地只采几株时会明显偏低，仅作对照
+        ("采伐蓄积（工作簿公式）", summary["cut_volume"], "m³"),
+        ("抚育后树种组成", summary["composition_after"] or "", "按蓄积凑十"),
         ("照片", sub.get("photo_count", 0), "张"),
         ("轨迹点", len(sub.get("track") or []), "个"),
     ]

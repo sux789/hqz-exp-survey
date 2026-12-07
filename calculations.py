@@ -26,6 +26,59 @@ def cutting_volume(params, count):
     return params["a"] * (count ** params["exponent"])
 
 
+def allocate_cut_by_diameter(trees, cut, schema, visible_species):
+    """采伐只按径阶记株数（没有树种维度），这里把每个径阶的采伐株数按该径阶内
+    各树种的株数比例分摊到树种，供「抚育后树种组成」使用。
+
+    同径阶只有一个树种时精确；混交径阶按株数近似（与作业设计按株数控制强度的做法一致）。
+    该径阶调查株数为 0 却有采伐株数时无法分摊，直接跳过（不凭猜测归户）。
+    """
+    allocation = {}
+    for dbh in schema["diameters"]:
+        key = str(dbh)
+        counts = {}
+        total = 0
+        for name in visible_species:
+            value = int(((trees.get(name) or {}).get(key) or {}).get("count") or 0)
+            counts[name] = value
+            total += value
+        cut_count = int(cut.get(key) or 0)
+        if not cut_count or total <= 0:
+            continue
+        for name, value in counts.items():
+            if not value:
+                continue
+            allocation.setdefault(name, {})[key] = cut_count * value / total
+    return allocation
+
+
+def composition_ten(species_volume):
+    """蓄积凑十法：各树种蓄积占比 ×10 → 四舍五入到整数 → 合计修正为 10，
+    按蓄积降序拼成「9云南松1其他阔叶」。占比被舍成 0 的树种不出现。
+    """
+    positive = {name: value for name, value in species_volume.items() if value and value > 0}
+    total = sum(positive.values())
+    if total <= 0:
+        return ""
+    parts = {
+        name: int(round_half_up(value / total * 10, 0))
+        for name, value in positive.items()
+    }
+    ordered = sorted(parts, key=lambda name: (-positive[name], name))
+    diff = 10 - sum(parts.values())
+    if diff > 0:
+        parts[ordered[0]] += diff
+    elif diff < 0:
+        remaining = -diff
+        for name in ordered:
+            while remaining and parts[name] > 1:
+                parts[name] -= 1
+                remaining -= 1
+            if not remaining:
+                break
+    return "".join(f"{parts[name]}{name}" for name in ordered if parts[name] > 0)
+
+
 def calculate_summary(survey, schema, visible_species):
     trees = survey.get("trees", {})
     cut = survey.get("cut", {})
@@ -60,16 +113,59 @@ def calculate_summary(survey, schema, visible_species):
         cut_count += count
         cut_volume += cutting_volume(schema["cut"], count)
 
+    # 抚育后 = 伐前 − 按径阶株数比例分摊到树种的采伐量。
+    # 采伐蓄积的分母口径仍是工作簿的采伐公式（cut_volume），与树种组成分摊口径分开，
+    # 两条强度的分子因此可对上设计表；组成只用于展示「作业后各树种占比」。
+    allocation = allocate_cut_by_diameter(trees, cut, schema, visible_species)
+    species_after = {}
+    allocated_cut_volume = 0.0
+    for name in visible_species:
+        params = schema["species"][name]
+        rows = trees.get(name, {}) or {}
+        after_count = species_totals[name]["count"]
+        after_volume = species_totals[name]["volume"]
+        allocated_count = 0.0
+        species_cut_volume = 0.0
+        for key, share in (allocation.get(name) or {}).items():
+            height = (rows.get(key) or {}).get("height")
+            unit = unit_volume(params, float(key), height)
+            allocated_count += share
+            species_cut_volume += unit * share
+            after_count -= share
+            after_volume -= unit * share
+        allocated_cut_volume += species_cut_volume
+        species_after[name] = {
+            "count": round_half_up(after_count, 2),
+            "volume": round_half_up(after_volume, 3),
+            "cut_count": round_half_up(allocated_count, 2),
+            "cut_volume": round_half_up(species_cut_volume, 3),
+        }
+
     factor = schema.get("area_factor", 15.0)
+    total_volume = round_half_up(total_volume, 3)
+    cut_volume = round_half_up(cut_volume, 3)
+    remaining_count = plot_count - cut_count
     return {
         "species": species_totals,
         "plot_count": plot_count,
         "average_dbh": math.sqrt(weighted_dbh_squares / plot_count) if plot_count else 0.0,
-        "total_volume": round_half_up(total_volume, 3),
+        "total_volume": total_volume,
         "per_hectare_count": round_half_up(plot_count * factor, 3),
         "per_hectare_volume": round_half_up(total_volume * factor, 3),
         "cut_count": cut_count,
-        "cut_volume": round_half_up(cut_volume, 3),
+        "cut_volume": cut_volume,
+        # 样地口径采伐蓄积：Σ(采伐株数 × 该径阶单株材积)，与伐前蓄积同源、可勾稽。
+        # 工作簿的采伐公式 a·n^exponent 是按「小班采伐株数」标定的幂函数，样地只采几株时
+        # 会严重低估（实测 5 株只剩 0.005 m³，蓄积强度 0.2%），故强度不能用它。
+        "plot_cut_volume": round_half_up(allocated_cut_volume, 3),
+        # 作业后（采伐后保留）每亩株数：1 公顷 = 15 亩，先按系数折成每公顷再 ÷15
+        "remaining_count": remaining_count,
+        "per_mu_count_after": round_half_up(remaining_count * factor / 15, 1),
+        "count_intensity": round_half_up(cut_count / plot_count * 100, 1) if plot_count else 0.0,
+        "volume_intensity": round_half_up(allocated_cut_volume / total_volume * 100, 1) if total_volume else 0.0,
+        "species_after": species_after,
+        "allocated_cut_volume": round_half_up(allocated_cut_volume, 3),
+        "composition_after": composition_ten({name: item["volume"] for name, item in species_after.items()}),
     }
 
 

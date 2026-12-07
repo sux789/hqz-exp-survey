@@ -459,11 +459,41 @@ function renderSurveyTable() {
   species.forEach(({ name }) => { html += `<td class="subtotal-cell">—</td><td class="subtotal-cell" id="volume-total-${escapeHtml(name)}">0.000</td>`; });
   html += '</tr></tbody>';
   $('#surveyTable').innerHTML = html;
-  $('#formulaNote').textContent = `单株材积 V = ROUND(a × D^b × H^c, 3)，径阶蓄积 = 单株材积 × 株数；每公顷换算系数 ${state.detail.schema.area_factor}。`;
+  $('#formulaNote').textContent = `单株材积 V = ROUND(a × D^b × H^c, 3)，径阶蓄积 = 单株材积 × 株数；每公顷换算系数 ${state.detail.schema.area_factor}，每亩 = 每公顷 ÷ 15。统计区采伐蓄积与两项强度按样地实测口径（采伐株数 × 单株材积、÷ 伐前同口径），表中「采伐蓄积」列仍按工作簿原公式；抚育后树种组成按径阶株数比例分摊后以蓄积凑十。`;
 }
 
 function round3(value) {
   return Math.round((value + Number.EPSILON) * 1000) / 1000;
+}
+
+// 蓄积凑十法：各树种占比 ×10 → 四舍五入 → 合计修正为 10 → 按蓄积降序拼成「9云南松1其他阔叶」
+function compositionTen(volumes) {
+  const names = Object.keys(volumes).filter((name) => volumes[name] > 0);
+  const total = names.reduce((sum, name) => sum + volumes[name], 0);
+  if (!total) return '';
+  const parts = {};
+  names.forEach((name) => {
+    parts[name] = Math.round(volumes[name] / total * 10 + 1e-9);
+  });
+  const ordered = names.slice().sort((a, b) => (volumes[b] - volumes[a]) || a.localeCompare(b));
+  let diff = 10 - ordered.reduce((sum, name) => sum + parts[name], 0);
+  if (diff > 0) {
+    parts[ordered[0]] += diff;
+  } else if (diff < 0) {
+    let remaining = -diff;
+    ordered.forEach((name) => {
+      while (remaining && parts[name] > 1) {
+        parts[name] -= 1;
+        remaining -= 1;
+      }
+    });
+  }
+  return ordered.filter((name) => parts[name] > 0).map((name) => `${parts[name]}${name}`).join('');
+}
+
+function formatPerMu(value) {
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
 function unitVolume(params, dbh, height) {
@@ -482,7 +512,12 @@ function recalculateSurvey() {
   let allVolume = 0;
   let cutCount = 0;
   let cutVolume = 0;
+  const units = {};
+  const counts = {};
+  const speciesVolumes = {};
   species.forEach(({ name }) => {
+    units[name] = {};
+    counts[name] = {};
     let speciesCount = 0;
     let speciesVolume = 0;
     schema.diameters.forEach((dbh) => {
@@ -494,10 +529,13 @@ function recalculateSurvey() {
       speciesVolume += volume;
       plotCount += values.count || 0;
       weightedSquares += (values.count || 0) * dbh * dbh;
+      units[name][dbh] = unit;
+      counts[name][dbh] = values.count || 0;
       $(`#unit-${CSS.escape(name)}-${dbh}`).textContent = unit.toFixed(3);
       $(`#volume-${CSS.escape(name)}-${dbh}`).textContent = volume.toFixed(3);
     });
     speciesVolume = round3(speciesVolume);
+    speciesVolumes[name] = speciesVolume;
     allVolume += speciesVolume;
     $(`#count-total-${CSS.escape(name)}`).textContent = speciesCount;
     $(`#volume-total-${CSS.escape(name)}`).textContent = speciesVolume.toFixed(3);
@@ -509,14 +547,41 @@ function recalculateSurvey() {
     cutVolume += volume;
     $(`#cut-volume-${dbh}`).textContent = volume.toFixed(3);
   });
+  // 采伐只记到径阶：同径阶内按各树种株数比例分摊，得到各树种采伐量（与后端同一口径）
+  const allocatedCounts = {};
+  species.forEach(({ name }) => { allocatedCounts[name] = {}; });
+  schema.diameters.forEach((dbh) => {
+    const cut = survey.cut[dbh] || 0;
+    const total = species.reduce((sum, { name }) => sum + (counts[name][dbh] || 0), 0);
+    if (!cut || !total) return;
+    species.forEach(({ name }) => {
+      const count = counts[name][dbh] || 0;
+      if (!count) return;
+      allocatedCounts[name][dbh] = cut * count / total;
+    });
+  });
+  let plotCutVolume = 0;
+  const afterVolumes = {};
+  species.forEach(({ name }) => {
+    let speciesCutVolume = 0;
+    Object.keys(allocatedCounts[name]).forEach((dbh) => {
+      speciesCutVolume += (units[name][dbh] || 0) * allocatedCounts[name][dbh];
+    });
+    plotCutVolume += speciesCutVolume;
+    afterVolumes[name] = round3(speciesVolumes[name] - speciesCutVolume);
+  });
   $('#cut-count-total').textContent = cutCount;
   $('#cut-volume-total').textContent = cutVolume.toFixed(3);
   $('#summaryCount').textContent = plotCount;
   $('#summaryDbh').textContent = (plotCount ? Math.sqrt(weightedSquares / plotCount) : 0).toFixed(1);
   $('#summaryPerHaCount').textContent = round3(plotCount * schema.area_factor);
   $('#summaryPerHaVolume').textContent = round3(allVolume * schema.area_factor).toFixed(3);
+  $('#summaryPerMuAfter').textContent = formatPerMu((plotCount - cutCount) * schema.area_factor / 15);
+  $('#summaryCountIntensity').textContent = (plotCount ? cutCount / plotCount * 100 : 0).toFixed(1);
+  $('#summaryVolumeIntensity').textContent = (allVolume ? plotCutVolume / allVolume * 100 : 0).toFixed(1);
   $('#summaryCutCount').textContent = cutCount;
-  $('#summaryCutVolume').textContent = round3(cutVolume).toFixed(3);
+  $('#summaryCutVolume').textContent = round3(plotCutVolume).toFixed(3);
+  $('#summaryComposition').textContent = compositionTen(afterVolumes) || '—';
 }
 
 function setSaveStatus(text, className = '') {

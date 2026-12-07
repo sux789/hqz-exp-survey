@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -10,7 +11,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from app import ASSET_VERSION, create_app
-from calculations import calculate_summary, unit_volume
+from calculations import calculate_summary, composition_ten, round_half_up, unit_volume
 from export_xlsx import build_project_workbook
 from param_parser import public_params
 from workbook import WorkbookError, parse_workbook, survey_species
@@ -129,6 +130,58 @@ class WorkbookTests(unittest.TestCase):
         self.assertEqual(summary["per_hectare_count"], 60)
         self.assertEqual(summary["per_hectare_volume"], 0.75)
         self.assertEqual(summary["cut_count"], 2)
+
+    def test_summary_after_cutting_uses_plot_volume_and_composition(self):
+        """v1.6.2：作业后每亩株数 / 两项强度 / 抚育后树种组成（蓄积凑十）。
+        采伐只记径阶，混交径阶按株数比例分摊；蓄积强度用样地单株材积口径。"""
+        parsed = parse_workbook(SAMPLE)
+        schema = parsed["schema"]
+        kun, other = schema["species"]["云南松"], schema["species"]["其他阔叶"]
+        survey = {
+            "plot_no": "1",
+            "trees": {
+                "云南松": {"6": {"height": 8, "count": 2}, "10": {"height": 10, "count": 2}},
+                "其他阔叶": {"6": {"height": 8, "count": 2}},
+            },
+            "cut": {"6": 2, "50": 2},   # 50 径阶没有调查株数 → 不参与树种分摊
+        }
+        summary = calculate_summary(survey, schema, ["云南松", "其他阔叶"])
+        self.assertEqual(summary["plot_count"], 6)
+        self.assertEqual(summary["cut_count"], 4)
+        self.assertEqual(summary["remaining_count"], 2)
+        self.assertEqual(summary["per_mu_count_after"], 2.0)     # (6-4)*15/15
+        self.assertEqual(summary["count_intensity"], 66.7)       # 4/6
+        # 径阶 6 采伐 2 株按 2:2 分摊 → 各 1 株，蓄积只用样地单株材积
+        expected_cut_volume = unit_volume(kun, 6, 8) + unit_volume(other, 6, 8)
+        self.assertEqual(summary["plot_cut_volume"], round_half_up(expected_cut_volume, 3))
+        self.assertAlmostEqual(
+            summary["volume_intensity"],
+            expected_cut_volume / summary["total_volume"] * 100,
+            delta=0.06,
+        )
+        # 工作簿公式口径保留、且与样地口径不同（防止以后误把强度改回公式口径）
+        self.assertNotEqual(summary["cut_volume"], summary["plot_cut_volume"])
+        parts = re.findall(r"(\d+)([^\d]+)", summary["composition_after"])
+        self.assertEqual(sum(int(value) for value, _ in parts), 10)
+        self.assertEqual({name for _, name in parts}, {"云南松", "其他阔叶"})
+
+    def test_composition_ten_rounds_to_exactly_ten(self):
+        self.assertEqual(composition_ten({"a": 9, "b": 1}), "9a1b")
+        self.assertEqual(composition_ten({"a": 5, "b": 5}), "5a5b")
+        self.assertEqual(composition_ten({"a": 100, "b": 1}), "10a")
+        self.assertEqual(composition_ten({}), "")
+        mixed = composition_ten({"a": 3.4, "b": 3.3, "c": 3.3})
+        self.assertEqual(sum(int(v) for v, _ in re.findall(r"(\d+)([^\d]+)", mixed)), 10)
+        self.assertEqual(composition_ten({"a": 0, "b": 2}), "10b")
+
+    def test_empty_survey_summary_has_zero_intensity(self):
+        parsed = parse_workbook(SAMPLE)
+        summary = calculate_summary({"trees": {}, "cut": {}}, parsed["schema"],
+                                    ["云南松", "其他阔叶"])
+        self.assertEqual(summary["count_intensity"], 0.0)
+        self.assertEqual(summary["volume_intensity"], 0.0)
+        self.assertEqual(summary["composition_after"], "")
+        self.assertEqual(summary["per_mu_count_after"], 0.0)
 
     def test_param_sheet_drives_features_and_compression(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -15,3 +15,4 @@
 | 统一账号 | forest-data（森林门户 `/forest`）的账号体系；exp-survey 只读其 session，不自建账号 | 门户账号、forest-data 用户体系 | 不是本应用 `instance/survey.sqlite3` 里的账号 |
 | 登录态 | 门户登录后写入的 `session["user_id"]`，本应用每次请求现查 `users` 表校验 `is_active` 与 `expires_at` | 会话、cookie | 不是本应用自己签发的 token |
 | 覆盖更新 | 按小班号对齐新 Excel，就地更新基础数据并保留调查/照片/轨迹；需输入项目文件名确认 | 更新 Excel | 不是新建项目（不产生新 project id） |
+| 统计区作业指标 | 作业后每亩 =(株数−采伐)×系数÷15；蓄积强度用样地实测口径；组成按径阶分摊后蓄积凑十。doc/014 | 伐后指标 | 不是基础表伐前值 |
