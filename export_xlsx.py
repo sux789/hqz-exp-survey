@@ -118,7 +118,7 @@ def _sheet_for(wb, sub, schema, filename, used):
     survey = sub.get("survey") or {}
     diameters = schema.get("diameters") or []
     visible = [item["name"] for item in species]
-    summary = calculate_summary(survey, schema, visible)
+    summary = calculate_summary(survey, schema, visible, (fields or {}).get("area"))
     ws = wb.create_sheet(_sheet_name(fields, sub.get("plot_no"), sub.get("source_row"), used))
 
     _write_title(ws, filename)
@@ -187,7 +187,9 @@ def _sheet_for(wb, sub, schema, filename, used):
         ("平均胸径", round(summary["average_dbh"], 2), "cm"),
         ("每公顷株数", summary["per_hectare_count"], "株/hm²"),
         ("每公顷蓄积", summary["per_hectare_volume"], "m³/hm²"),
+        ("保留株数", summary["remaining_count"], "株"),
         ("作业后每亩株数", summary["per_mu_count_after"], "株/亩"),
+        ("小班采伐株数", summary["small_class_cut_count"] if summary["small_class_cut_count"] is not None else "", "株"),
         ("株数强度", summary["count_intensity"], "%"),
         ("蓄积强度", summary["volume_intensity"], "%"),
         ("采伐株数", summary["cut_count"], "株"),

@@ -151,7 +151,7 @@ def normalize_slots(stored, default_order, candidates, required=(), min_size=SLO
     return slots
 
 
-def calculate_summary(survey, schema, visible_species):
+def calculate_summary(survey, schema, visible_species, area=None):
     trees = survey.get("trees", {})
     cut = survey.get("cut", {})
     species_totals = {}
@@ -233,8 +233,13 @@ def calculate_summary(survey, schema, visible_species):
         # 作业后（采伐后保留）每亩株数：1 公顷 = 15 亩，先按系数折成每公顷再 ÷15
         "remaining_count": remaining_count,
         "per_mu_count_after": round_half_up(remaining_count * factor / 15, 1),
-        "count_intensity": round_half_up(cut_count / plot_count * 100, 1) if plot_count else 0.0,
-        "volume_intensity": round_half_up(allocated_cut_volume / total_volume * 100, 1) if total_volume else 0.0,
+        # 强度保留 2 位：株数强度 = 采伐株数 ÷ 样地总株数；蓄积强度 = 采伐蓄积 ÷ 样地蓄积（v1.7.2）
+        "count_intensity": round_half_up(cut_count / plot_count * 100, 2) if plot_count else 0.0,
+        "volume_intensity": round_half_up(allocated_cut_volume / total_volume * 100, 2) if total_volume else 0.0,
+        # 小班采伐株数 = 每亩采伐株数 × 小班面积（亩）；样地面积 = 15/area_factor 亩，缺面积时为 None
+        "small_class_cut_count": (
+            round_half_up(cut_count * factor / 15 * float(area), 0) if area else None
+        ),
         "species_after": species_after,
         "allocated_cut_volume": round_half_up(allocated_cut_volume, 3),
         "composition_after": composition_ten({name: item["volume"] for name, item in species_after.items()}),

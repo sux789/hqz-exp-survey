@@ -636,9 +636,17 @@ function recalculateSurvey() {
   $('#summaryDbh').textContent = (plotCount ? Math.sqrt(weightedSquares / plotCount) : 0).toFixed(1);
   $('#summaryPerHaCount').textContent = round3(plotCount * schema.area_factor);
   $('#summaryPerHaVolume').textContent = round3(allVolume * schema.area_factor).toFixed(3);
-  $('#summaryPerMuAfter').textContent = formatPerMu((plotCount - cutCount) * schema.area_factor / 15);
-  $('#summaryCountIntensity').textContent = (plotCount ? cutCount / plotCount * 100 : 0).toFixed(1);
-  $('#summaryVolumeIntensity').textContent = (allVolume ? plotCutVolume / allVolume * 100 : 0).toFixed(1);
+  const remainingCount = plotCount - cutCount;
+  const smallClassArea = Number(state.detail.fields?.area) || 0;
+  // 小班采伐株数 = 每亩采伐株数 × 小班面积；没有面积字段时显示「—」，不硬编 0
+  const smallClassCut = smallClassArea
+    ? Math.round(cutCount * schema.area_factor / 15 * smallClassArea)
+    : null;
+  $('#summaryRemaining').textContent = remainingCount;
+  $('#summaryPerMuAfter').textContent = formatPerMu(remainingCount * schema.area_factor / 15);
+  $('#summarySmallClassCut').textContent = smallClassCut == null ? '—' : smallClassCut;
+  $('#summaryCountIntensity').textContent = (plotCount ? cutCount / plotCount * 100 : 0).toFixed(2);
+  $('#summaryVolumeIntensity').textContent = (allVolume ? plotCutVolume / allVolume * 100 : 0).toFixed(2);
   $('#summaryCutCount').textContent = cutCount;
   $('#summaryCutVolume').textContent = round3(plotCutVolume).toFixed(3);
   $('#summaryComposition').textContent = compositionTen(afterVolumes) || '—';

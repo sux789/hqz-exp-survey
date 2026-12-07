@@ -110,7 +110,7 @@ MIGRATIONS = (
 # 静态资源版本：每次发版递增，模板把它拼到 ?v= 上。
 # 原因：Capacitor WebView 会把 app.js 缓存到本地，HTML 改了但 JS 还是旧的 →
 # 旧页面继续 POST 已删除的 /api/login，拿到 404 HTML 就报 "is not valid JSON"。
-ASSET_VERSION = "v1.7.1"
+ASSET_VERSION = "v1.7.2"
 
 
 def parse_blob(filename, blob):
@@ -290,7 +290,7 @@ def create_app(prefix="", test_config=None):
             "SELECT * FROM plots WHERE subcompartment_id = ? ORDER BY id", (sub_id,)
         ).fetchall()
 
-    def plot_json(row, schema=None, visible=None, keep=None):
+    def plot_json(row, schema=None, visible=None, keep=None, area=None):
         stored = json.loads(row["survey_json"] or "{}")
         # 读时投影：参数「调查树种」换列后老样地缺新树种的键，前端按新列取数会崩（v1.6.1）
         # keep 与 visible 分开（v1.7）：visible=槽位树种（统计/显示口径），
@@ -312,7 +312,7 @@ def create_app(prefix="", test_config=None):
             "photo_count": len(photos),
         }
         if schema is not None:
-            payload["summary"] = calculate_summary(survey, schema, visible or [])
+            payload["summary"] = calculate_summary(survey, schema, visible or [], area)
         return payload
 
     def sub_summary(row, plots=()):
@@ -358,7 +358,8 @@ def create_app(prefix="", test_config=None):
             stored_names.update((json.loads(plot["survey_json"] or "{}").get("trees") or {}).keys())
         candidates = slot_candidates(all_species, schema, stored_names)
         # 先用全集投影一次，才能算出「作业后蓄积」来决定默认槽位顺序
-        plots = [plot_json(plot, schema, candidates, candidates) for plot in plot_rows]
+        area = json.loads(row["fields_json"]).get("area")
+        plots = [plot_json(plot, schema, candidates, candidates, area) for plot in plot_rows]
         after_volumes = {}
         for plot in plots:
             for name, item in (plot["summary"].get("species_after") or {}).items():
@@ -392,7 +393,7 @@ def create_app(prefix="", test_config=None):
             by_name.setdefault(name, {"name": name, "coefficient": None})
         species = [by_name[name] for name in visible]
         if visible != candidates:
-            plots = [plot_json(plot, schema, visible, candidates) for plot in plot_rows]
+            plots = [plot_json(plot, schema, visible, candidates, area) for plot in plot_rows]
         first = plots[0]
         return {
             "id": row["id"],
@@ -626,7 +627,7 @@ def create_app(prefix="", test_config=None):
         stored = json.loads(row["slots_json"] or "[]") if "slots_json" in row.keys() else []
         visible = ([name for name in stored if name]
                    if isinstance(stored, list) and len(stored) == SLOT_COUNT else all_names)
-        return plot_json(plot_row, schema, visible, all_names)
+        return plot_json(plot_row, schema, visible, all_names, json.loads(row["fields_json"]).get("area"))
 
     def clean_survey(payload, row):
         if not isinstance(payload, dict):
@@ -668,7 +669,7 @@ def create_app(prefix="", test_config=None):
             raise WorkbookError("采伐株数包含固定范围外的胸径项")
         cut = {dbh: numeric(raw_cut.get(dbh), f"采伐 {dbh}cm 株数", integer=True) for dbh in diameters}
         survey = {"trees": trees, "cut": cut}
-        return survey, calculate_summary(survey, schema, visible)
+        return survey, calculate_summary(survey, schema, visible, json.loads(row["fields_json"]).get("area"))
 
     def store_plot_survey(sub_id, plot_id):
         row = get_subcompartment(sub_id)

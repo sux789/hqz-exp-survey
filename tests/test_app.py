@@ -151,15 +151,20 @@ class WorkbookTests(unittest.TestCase):
         self.assertEqual(summary["cut_count"], 4)
         self.assertEqual(summary["remaining_count"], 2)
         self.assertEqual(summary["per_mu_count_after"], 2.0)     # (6-4)*15/15
-        self.assertEqual(summary["count_intensity"], 66.7)       # 4/6
+        self.assertEqual(summary["count_intensity"], 66.67)      # 4/6，2 位小数
+        self.assertIsNone(summary["small_class_cut_count"])      # 没传小班面积 → 不折算
         # 径阶 6 采伐 2 株按 2:2 分摊 → 各 1 株，蓄积只用样地单株材积
         expected_cut_volume = unit_volume(kun, 6, 8) + unit_volume(other, 6, 8)
         self.assertEqual(summary["plot_cut_volume"], round_half_up(expected_cut_volume, 3))
         self.assertAlmostEqual(
             summary["volume_intensity"],
             expected_cut_volume / summary["total_volume"] * 100,
-            delta=0.06,
+            delta=0.006,
         )
+        # 传面积才折算：小班采伐株数 = 每亩采伐株数 × 小班面积
+        with_area = calculate_summary(survey, schema, ["云南松", "其他阔叶"], 220.72)
+        self.assertEqual(with_area["small_class_cut_count"],
+                         round_half_up(4 * 15 / 15 * 220.72, 0))
         # 工作簿公式口径保留、且与样地口径不同（防止以后误把强度改回公式口径）
         self.assertNotEqual(summary["cut_volume"], summary["plot_cut_volume"])
         parts = re.findall(r"(\d+)([^\d]+)", summary["composition_after"])
