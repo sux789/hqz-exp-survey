@@ -104,6 +104,40 @@ def order_species_by_after(species, after_volumes):
     return list(species)
 
 
+SLOT_COUNT = 3
+
+
+def normalize_slots(stored, default_order, candidates, size=SLOT_COUNT):
+    """调查页固定 size 个树种槽位（v1.7）。
+
+    已显式设置过（长度正好 = size）就原样保留——空槽是合法状态，外业可以只用 2 个树种；
+    只把不在候选集合里的、重复的树种清成空槽。
+    从未设置过才按 default_order 依次填满（默认顺序 = 作业后蓄积降序，无数据按组成系数）。
+    """
+    allowed = set(candidates)
+    if isinstance(stored, list) and len(stored) == size:
+        slots = []
+        seen = set()
+        for name in stored:
+            if isinstance(name, str) and name in allowed and name not in seen:
+                slots.append(name)
+                seen.add(name)
+            else:
+                slots.append(None)
+        return slots
+    slots = []
+    seen = set()
+    for name in default_order:
+        if len(slots) >= size:
+            break
+        if name in allowed and name not in seen:
+            slots.append(name)
+            seen.add(name)
+    while len(slots) < size:
+        slots.append(None)
+    return slots
+
+
 def calculate_summary(survey, schema, visible_species):
     trees = survey.get("trees", {})
     cut = survey.get("cut", {})

@@ -273,19 +273,27 @@ function plotSurveyReady(detail, plot) {
   if (!plot.survey.cut) plot.survey.cut = blank.cut;
 }
 
+/** 把一份详情 payload 装进页面（切换树种后也走这里，保证表格/统计/照片一起刷新）。 */
+function applyDetail(data, preferredPlotId) {
+  state.detail = data;
+  const plots = data.plots || [];
+  const wanted = Number(preferredPlotId);
+  state.plotId = (plots.find((plot) => plot.id === wanted)
+    || plots.find((plot) => plot.id === state.plotId)
+    || plots[0])?.id ?? null;
+  plots.forEach((plot) => plotSurveyReady(data, plot));
+  renderDetail();
+}
+
 async function loadDetail(subId, plotId) {
   stopTracking(false);
   showView('detail');
   $('#pageSubtitle').textContent = '样地调查';
   $('#surveyTable').innerHTML = '';
   try {
-    state.detail = await api(`/api/subcompartments/${subId}`);
-    const plots = state.detail.plots || [];
-    const wanted = Number(plotId);
-    state.plotId = (plots.find((plot) => plot.id === wanted) || plots[0])?.id ?? null;
-    plots.forEach((plot) => plotSurveyReady(state.detail, plot));
-    renderDetail();
-    if (state.detail.params?.has_track !== false) initTrackMap();
+    const data = await api(`/api/subcompartments/${subId}`);
+    applyDetail(data, plotId);
+    if (data.params?.has_track !== false) initTrackMap();
   } catch (error) {
     toast(error.message, true);
     if (state.project) navigate(`#/project/${state.project.id}`);
@@ -428,38 +436,90 @@ function countControl(type, species, dbh, value) {
   return `<div class="number-control"><button type="button" data-step="-1" data-type="${type}" ${speciesAttr} data-dbh="${dbh}" aria-label="减少株数">−</button><input class="survey-input" type="number" min="0" step="1" inputmode="numeric" value="${value || 0}" data-type="${type}" ${speciesAttr} data-dbh="${dbh}" aria-label="${type === 'cut' ? '采伐' : escapeHtml(species)} ${dbh}厘米株数"><button type="button" data-step="1" data-type="${type}" ${speciesAttr} data-dbh="${dbh}" aria-label="增加株数">+</button></div>`;
 }
 
+/** 表头树种下拉：选项 = 参数「调查树种」全集，已被其他槽位占用的置灰。 */
+function slotSelect(index, selected) {
+  const candidates = state.detail.slot_candidates || [];
+  const slots = state.detail.slots || [];
+  const used = slots.filter((name, position) => name && position !== index);
+  const options = ['<option value="">选择树种</option>'].concat(
+    candidates.map((name) => {
+      const disabled = used.includes(name) ? ' disabled' : '';
+      const chosen = name === selected ? ' selected' : '';
+      return `<option value="${escapeHtml(name)}"${chosen}${disabled}>${escapeHtml(name)}</option>`;
+    }),
+  ).join('');
+  return `<select class="slot-select" data-slot="${index}" aria-label="第${index + 1}列树种">${options}</select>`;
+}
+
 function renderSurveyTable() {
-  const { schema, species } = state.detail;
+  const { schema, slots } = state.detail;
   const survey = currentPlot().survey;
+  const names = slots || [];
   let html = '<thead><tr><th class="dbh-cell" rowspan="2">胸径<br>(cm)</th>';
-  species.forEach(({ name }) => { html += `<th colspan="2">${escapeHtml(name)}</th>`; });
+  names.forEach((name, index) => {
+    html += `<th colspan="2" class="slot-head">${slotSelect(index, name)}</th>`;
+  });
   html += '<th class="cut-head" colspan="2">采伐</th>';
-  species.forEach(({ name }) => { html += `<th colspan="2">${escapeHtml(name)}蓄积</th>`; });
+  names.forEach((name) => {
+    html += `<th colspan="2" class="${name ? '' : 'slot-empty'}">${name ? `${escapeHtml(name)}蓄积` : '—'}</th>`;
+  });
   html += '</tr><tr>';
-  species.forEach(() => { html += '<th>树高<br>(m)</th><th>株数</th>'; });
+  names.forEach(() => { html += '<th>树高<br>(m)</th><th>株数</th>'; });
   html += '<th class="cut-head">株数</th><th class="cut-head">蓄积<br>(m³)</th>';
-  species.forEach(() => { html += '<th>单株<br>(m³)</th><th>径阶<br>(m³)</th>'; });
+  names.forEach(() => { html += '<th>单株<br>(m³)</th><th>径阶<br>(m³)</th>'; });
   html += '</tr></thead><tbody>';
   schema.diameters.forEach((dbh) => {
     html += `<tr><td class="dbh-cell">${dbh}</td>`;
-    species.forEach(({ name }) => {
+    names.forEach((name) => {
+      if (!name) { html += '<td class="slot-empty">—</td><td class="slot-empty">—</td>'; return; }
       const values = survey.trees[name]?.[dbh] || { height: null, count: 0 };
       html += `<td><input class="survey-input" type="number" min="0" step="0.1" inputmode="decimal" value="${values.height ?? ''}" data-type="height" data-species="${escapeHtml(name)}" data-dbh="${dbh}" aria-label="${escapeHtml(name)} ${dbh}厘米树高"></td>`;
       html += `<td>${countControl('count', name, dbh, values.count)}</td>`;
     });
     html += `<td class="cut-cell">${countControl('cut', null, dbh, survey.cut?.[dbh])}</td><td class="calc-cell cut-cell" id="cut-volume-${dbh}">0.000</td>`;
-    species.forEach(({ name }) => {
+    names.forEach((name) => {
+      if (!name) { html += '<td class="calc-cell slot-empty">—</td><td class="calc-cell slot-empty">—</td>'; return; }
       html += `<td class="calc-cell" id="unit-${escapeHtml(name)}-${dbh}">0.000</td><td class="calc-cell" id="volume-${escapeHtml(name)}-${dbh}">0.000</td>`;
     });
     html += '</tr>';
   });
   html += '<tr><td class="dbh-cell subtotal-cell">小计</td>';
-  species.forEach(({ name }) => { html += `<td class="subtotal-cell">—</td><td class="subtotal-cell" id="count-total-${escapeHtml(name)}">0</td>`; });
+  names.forEach((name) => {
+    html += name
+      ? `<td class="subtotal-cell">—</td><td class="subtotal-cell" id="count-total-${escapeHtml(name)}">0</td>`
+      : '<td class="subtotal-cell slot-empty">—</td><td class="subtotal-cell slot-empty">—</td>';
+  });
   html += '<td class="subtotal-cell cut-cell" id="cut-count-total">0</td><td class="subtotal-cell cut-cell" id="cut-volume-total">0.000</td>';
-  species.forEach(({ name }) => { html += `<td class="subtotal-cell">—</td><td class="subtotal-cell" id="volume-total-${escapeHtml(name)}">0.000</td>`; });
+  names.forEach((name) => {
+    html += name
+      ? `<td class="subtotal-cell">—</td><td class="subtotal-cell" id="volume-total-${escapeHtml(name)}">0.000</td>`
+      : '<td class="subtotal-cell slot-empty">—</td><td class="subtotal-cell slot-empty">—</td>';
+  });
   html += '</tr></tbody>';
   $('#surveyTable').innerHTML = html;
   $('#formulaNote').textContent = `单株材积 V = ROUND(a × D^b × H^c, 3)，径阶蓄积 = 单株材积 × 株数；每公顷换算系数 ${state.detail.schema.area_factor}，每亩 = 每公顷 ÷ 15。统计区采伐蓄积与两项强度按样地实测口径（采伐株数 × 单株材积、÷ 伐前同口径），表中「采伐蓄积」列仍按工作簿原公式；抚育后树种组成按径阶株数比例分摊后以蓄积凑十。`;
+}
+
+/** 换某一列的树种：只改显示槽位，数据按树种名各自保留（换回来还能找回）。 */
+async function changeSlot(index, name) {
+  const detail = state.detail;
+  if (!detail) return;
+  const slots = (detail.slots || []).slice();
+  const next = name || null;
+  if ((slots[index] || null) === next) return;
+  slots[index] = next;
+  try {
+    const data = await api(`/api/subcompartments/${detail.id}/slots`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slots }),
+    });
+    applyDetail(data);
+    toast(next ? `第 ${index + 1} 列：${next}` : `第 ${index + 1} 列已清空`);
+  } catch (error) {
+    toast(`切换树种失败：${error.message}`, true);
+    renderSurveyTable();          // 失败就把下拉还原成库里的值
+  }
 }
 
 function round3(value) {
@@ -1288,6 +1348,10 @@ $('#resetFilters').addEventListener('click', () => {
 });
 $('#surveyTable').addEventListener('input', (event) => {
   if (event.target.classList.contains('survey-input')) updateSurveyInput(event.target);
+});
+$('#surveyTable').addEventListener('change', (event) => {
+  const select = event.target.closest('.slot-select');
+  if (select) changeSlot(Number(select.dataset.slot), select.value);
 });
 $('#surveyTable').addEventListener('click', (event) => {
   const button = event.target.closest('button[data-step]');
