@@ -11,7 +11,8 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from app import ASSET_VERSION, create_app
-from calculations import calculate_summary, composition_ten, round_half_up, unit_volume
+from calculations import (calculate_summary, composition_ten, order_species_by_after,
+                          round_half_up, unit_volume)
 from export_xlsx import build_project_workbook
 from param_parser import public_params
 from workbook import WorkbookError, parse_workbook, survey_species
@@ -173,6 +174,24 @@ class WorkbookTests(unittest.TestCase):
         mixed = composition_ten({"a": 3.4, "b": 3.3, "c": 3.3})
         self.assertEqual(sum(int(v) for v, _ in re.findall(r"(\d+)([^\d]+)", mixed)), 10)
         self.assertEqual(composition_ten({"a": 0, "b": 2}), "10b")
+
+    def test_species_order_by_after_volume_with_fallbacks(self):
+        """v1.6.3：列序按作业后蓄积降序；并列/全 0 各自回退，不按名字乱排（C23）。"""
+        fixed = [{"name": name, "coefficient": None}
+                 for name in ("云南松", "油杉", "其他阔叶", "栎类")]
+        self.assertEqual(
+            [item["name"] for item in order_species_by_after(fixed, {"云南松": 2.4, "其他阔叶": 0.3})],
+            ["云南松", "其他阔叶", "油杉", "栎类"],          # 有蓄积的降序，没填的保持原序
+        )
+        self.assertEqual([item["name"] for item in order_species_by_after(fixed, {})],
+                         [item["name"] for item in fixed])     # 全 0 且无系数 → 参数字面顺序
+        composed = [{"name": "其他阔叶", "coefficient": 1},
+                    {"name": "云南松", "coefficient": 9}]
+        self.assertEqual([item["name"] for item in order_species_by_after(composed, {})],
+                         ["云南松", "其他阔叶"])               # 全 0 但有组成系数 → 系数降序
+        tied = [{"name": "油杉", "coefficient": None}, {"name": "云南松", "coefficient": None}]
+        self.assertEqual([item["name"] for item in order_species_by_after(tied, {"油杉": 1, "云南松": 1})],
+                         ["油杉", "云南松"])                   # 蓄积并列 → 保持原序
 
     def test_empty_survey_summary_has_zero_intensity(self):
         parsed = parse_workbook(SAMPLE)
@@ -546,8 +565,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.get_json())
 
         detail = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        # v1.6.3：列序按作业后蓄积降序——云南松 2 株在其他阔叶 1 株之前，没填的保持参数顺序
         self.assertEqual([item["name"] for item in detail["species"]],
-                         ["云南松", "油杉", "其他阔叶", "栎类"])
+                         ["云南松", "其他阔叶", "油杉", "栎类"])
         plot = detail["plots"][0]
         trees = plot["survey"]["trees"]
         # 4 个树种都要有骨架，且每个都有固定胸径的键（前端就是按 trees[name][dbh] 取的）
@@ -596,6 +616,31 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(trees["云南松"]["6"], {"height": 8, "count": 2})
         self.assertTrue(plot["has_survey"])
         self.assertEqual(plot["summary"]["plot_count"], 2)
+
+    def test_survey_columns_order_by_after_volume(self):
+        """v1.6.3：调查页列序按作业后蓄积降序；无数据回退参数顺序，列头与树数据同序。
+
+        顺序只在 GET 详情时算一次：前端拿到的 species 固定，录入过程中不重排（C23）。
+        """
+        project = self.upload("列序.xlsx", workbook_with_params([
+            ["调查树种", "其他阔叶 云南松", "树种", "", "顺序故意与蓄积相反", ""],
+        ]))
+        sub_id = self.client.get(
+            f"/api/projects/{project['id']}").get_json()["subcompartments"][0]["id"]
+        detail = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        self.assertEqual([item["name"] for item in detail["species"]], ["其他阔叶", "云南松"])
+
+        response = self.client.put(f"/api/subcompartments/{sub_id}/survey", json={
+            "trees": {"云南松": {"18": {"height": 13, "count": 4}},
+                      "其他阔叶": {"6": {"height": 7, "count": 1}}},
+            "cut": {},
+        })
+        self.assertEqual(response.status_code, 200, response.get_json())
+        detail = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        self.assertEqual([item["name"] for item in detail["species"]], ["云南松", "其他阔叶"])
+        # 树种集合不变（顺序由 species 数组承载；jsonify 会按键排序 dict，故不测 trees 的键序）
+        self.assertEqual(set(detail["plots"][0]["survey"]["trees"]), {"云南松", "其他阔叶"})
+        self.assertEqual(set(detail["plots"][0]["summary"]["species"]), {"云南松", "其他阔叶"})
 
     def test_survey_autosave_calculates_and_rejects_invalid_counts(self):
         sub_id = self.first_sub()

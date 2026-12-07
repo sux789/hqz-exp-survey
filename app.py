@@ -40,6 +40,7 @@ _workbook = _local_module("workbook")
 _export = _local_module("export_xlsx")
 calculate_summary = _calc.calculate_summary
 survey_view = _calc.survey_view
+order_species_by_after = _calc.order_species_by_after
 haversine_distance = _calc.haversine_distance
 default_params = _pp.default_params
 public_params = _pp.public_params
@@ -105,7 +106,7 @@ MIGRATIONS = (
 # 静态资源版本：每次发版递增，模板把它拼到 ?v= 上。
 # 原因：Capacitor WebView 会把 app.js 缓存到本地，HTML 改了但 JS 还是旧的 →
 # 旧页面继续 POST 已删除的 /api/login，拿到 404 HTML 就报 "is not valid JSON"。
-ASSET_VERSION = "v1.6.2"
+ASSET_VERSION = "v1.6.3"
 
 
 def parse_blob(filename, blob):
@@ -334,7 +335,18 @@ def create_app(prefix="", test_config=None):
         schema = json.loads(row["schema_json"])
         species = survey_species(json.loads(row["species_json"]), params_of(row))
         visible = [item["name"] for item in species]
-        plots = [plot_json(plot, schema, visible) for plot in plots_of(row["id"])]
+        plot_rows = plots_of(row["id"])
+        plots = [plot_json(plot, schema, visible) for plot in plot_rows]
+        # 列序按「作业后蓄积」降序（C23）：只用已保存数据排一次，录入过程中不重排。
+        after_volumes = {}
+        for plot in plots:
+            for name, item in (plot["summary"].get("species_after") or {}).items():
+                after_volumes[name] = after_volumes.get(name, 0.0) + float(item.get("volume") or 0.0)
+        species = order_species_by_after(species, after_volumes)
+        ordered = [item["name"] for item in species]
+        if ordered != visible:
+            # 顺序变了才重投影，保证 survey/summary 的键顺序与列头一致
+            plots = [plot_json(plot, schema, ordered) for plot in plot_rows]
         first = plots[0]
         return {
             "id": row["id"],

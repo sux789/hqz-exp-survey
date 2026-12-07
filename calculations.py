@@ -79,6 +79,31 @@ def composition_ten(species_volume):
     return "".join(f"{parts[name]}{name}" for name in ordered if parts[name] > 0)
 
 
+def order_species_by_after(species, after_volumes):
+    """调查页列顺序 = 作业后蓄积降序（与「抚育后树种组成」同一依据）。
+
+    只按**已保存**数据在 GET 详情时排一次，录入/保存过程中绝不重排——列顺序随打随变
+    会让外业找不到刚才那一列，是比「顺序不够漂亮」严重得多的体验事故（C23）。
+    蓄积全为 0（新样地、没填树高）时回退到树种组成系数降序（设计表 9云南松1其他阔叶
+    就是权威顺序），再回退到参数字面顺序。
+    """
+    totals = {name: float((after_volumes or {}).get(name) or 0.0) for name in after_volumes or {}}
+    if any(value > 0 for value in totals.values()):
+        # 蓄积并列（含都为 0 的树种）时保持参数字面顺序，避免「没填的树种被按名字重排」
+        index = {item["name"]: position for position, item in enumerate(species)}
+        return sorted(
+            species,
+            key=lambda item: (-totals.get(item["name"], 0.0), index[item["name"]]),
+        )
+    if any(item.get("coefficient") is not None for item in species):
+        index = {item["name"]: position for position, item in enumerate(species)}
+        return sorted(
+            species,
+            key=lambda item: (-(item.get("coefficient") or 0), index[item["name"]]),
+        )
+    return list(species)
+
+
 def calculate_summary(survey, schema, visible_species):
     trees = survey.get("trees", {})
     cut = survey.get("cut", {})
