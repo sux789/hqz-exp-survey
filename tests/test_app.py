@@ -59,6 +59,35 @@ def workbook_with_params(rows, name="带参数.xlsx"):
         return path.read_bytes()
 
 
+def workbook_with_composition(text, name="改组成.xlsx"):
+    """复制真实工作簿，把第一个小班（块）的「树种组成」改成 text，返回 bytes。
+
+    首表表头在第 2 行、下面有纵向合并（A2:A4…），数据从合并区之后的第一行开始——
+    直接写 header_row+1 会把表头改掉，所以按合并区的 max_row+1 定位。
+    """
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / name
+        shutil.copy(SAMPLE, path)
+        wb = load_workbook(path)
+        ws = wb.worksheets[0]
+        header_row = column = None
+        for row in range(1, 16):
+            for col in range(1, ws.max_column + 1):
+                value = str(ws.cell(row, col).value or "").replace("\n", "").strip()
+                if value == "树种组成":
+                    header_row, column = row, col
+                    break
+            if header_row:
+                break
+        data_start = header_row + 1
+        for merged in ws.merged_cells.ranges:
+            if merged.min_row <= header_row <= merged.max_row:
+                data_start = max(data_start, merged.max_row + 1)
+        ws.cell(data_start, column).value = text
+        wb.save(path)
+        return path.read_bytes()
+
+
 class WorkbookTests(unittest.TestCase):
     def test_parse_base_data_and_plot_schema(self):
         parsed = parse_workbook(SAMPLE)
@@ -437,6 +466,83 @@ class ApiTests(unittest.TestCase):
         # 导出明细的「树种」列：油杉不在该小班的树种组成里，能出现就证明固定树种生效了
         self.assertIn("油杉", values)
         self.assertIn("云南松", values)
+
+    def test_old_survey_survives_switch_to_fixed_species(self):
+        """v1.6.1：先按树种组成填过，再覆盖成「调查树种」固定 4 种，页面不能崩、旧数不能丢。
+
+        线上现象：覆盖后详情里树种列变成 4 种，但 plots.survey_json 仍是旧的两树种结构，
+        前端 recalculateSurvey 读 trees['油杉']['6'] → TypeError: reading '6'。
+        修法：读取时投影成当前树种的完整骨架（缺失补 0），DB 原文不动。
+        """
+        sub_id = self.first_sub()
+        response = self.client.put(f"/api/subcompartments/{sub_id}/survey", json={
+            "trees": {"云南松": {"6": {"height": 8, "count": 2}},
+                      "其他阔叶": {"6": {"height": 8, "count": 1}}},
+            "cut": {},
+        })
+        self.assertEqual(response.status_code, 200)
+
+        blob = workbook_with_params([
+            ["调查树种", "云南松 油杉 其他阔叶 栎类", "树种", "", "", ""],
+        ], name=SAMPLE.name)
+        response = self.client.post(
+            f"/admin/api/projects/{self.project['id']}/update",
+            data={"file": (io.BytesIO(blob), SAMPLE.name), "confirm": SAMPLE.name},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+
+        detail = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        self.assertEqual([item["name"] for item in detail["species"]],
+                         ["云南松", "油杉", "其他阔叶", "栎类"])
+        plot = detail["plots"][0]
+        trees = plot["survey"]["trees"]
+        # 4 个树种都要有骨架，且每个都有固定胸径的键（前端就是按 trees[name][dbh] 取的）
+        self.assertEqual(set(trees), {"云南松", "油杉", "其他阔叶", "栎类"})
+        self.assertEqual(set(trees["油杉"]), {str(dbh) for dbh in detail["schema"]["diameters"]})
+        # 旧数据必须原样保留，不能被补骨架冲掉
+        self.assertEqual(trees["云南松"]["6"], {"height": 8, "count": 2})
+        self.assertEqual(trees["其他阔叶"]["6"], {"height": 8, "count": 1})
+        self.assertEqual(trees["油杉"]["6"], {"height": None, "count": 0})
+        self.assertTrue(plot["has_survey"])
+        self.assertEqual(plot["summary"]["plot_count"], 3)
+        # 新结构回存不报错
+        response = self.client.put(f"/api/subcompartments/{sub_id}/survey",
+                                   json={"trees": trees, "cut": plot["survey"]["cut"]})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["summary"]["plot_count"], 3)
+
+    def test_old_survey_survives_composition_change(self):
+        """线上真实路径：工作簿没有参数表，只是覆盖后某小班的「树种组成」多了树种。
+
+        组成一变，species_json 就多一列，而旧 survey_json 里没有这个树种的键，
+        前端按新列取 trees['油杉']['6'] 依旧会崩 —— 与「调查树种」同一根因，一并守住。
+        """
+        sub_id = self.first_sub()
+        response = self.client.put(f"/api/subcompartments/{sub_id}/survey", json={
+            "trees": {"云南松": {"6": {"height": 8, "count": 2}},
+                      "其他阔叶": {"6": {"height": 8, "count": 1}}},
+            "cut": {},
+        })
+        self.assertEqual(response.status_code, 200)
+
+        blob = workbook_with_composition("5云南松5油杉", name=SAMPLE.name)
+        response = self.client.post(
+            f"/admin/api/projects/{self.project['id']}/update",
+            data={"file": (io.BytesIO(blob), SAMPLE.name), "confirm": SAMPLE.name},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+
+        detail = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        self.assertEqual([item["name"] for item in detail["species"]], ["云南松", "油杉"])
+        plot = detail["plots"][0]
+        trees = plot["survey"]["trees"]
+        self.assertIn("6", trees["油杉"])                    # 新列有骨架，不再是 undefined
+        self.assertEqual(trees["油杉"]["6"], {"height": None, "count": 0})
+        self.assertEqual(trees["云南松"]["6"], {"height": 8, "count": 2})
+        self.assertTrue(plot["has_survey"])
+        self.assertEqual(plot["summary"]["plot_count"], 2)
 
     def test_survey_autosave_calculates_and_rejects_invalid_counts(self):
         sub_id = self.first_sub()

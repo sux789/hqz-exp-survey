@@ -256,12 +256,21 @@ function currentPlot() {
   return plots.find((plot) => plot.id === state.plotId) || plots[0] || null;
 }
 
-/** 后端给的空样地没有 trees 骨架，这里补上，避免渲染时空指针。 */
+/** 补齐当前树种 × 固定胸径的骨架，已有数值一个都不动。
+ *
+ * v1.6.1：参数「调查树种」把列换成固定 4 种后，老样地的 survey.trees 仍只有原组成里的树种，
+ * 原先「trees 非空就整体跳过」会让新树种没有键，recalculateSurvey 读 trees['油杉']['6'] 直接崩
+ * （线上报 Cannot read properties of undefined (reading '6')）。这里改成逐树种逐径阶补齐。
+ */
 function plotSurveyReady(detail, plot) {
   if (!plot) return;
-  if (!plot.survey?.trees || !Object.keys(plot.survey.trees).length) {
-    plot.survey = emptySurvey(detail);
-  }
+  const blank = emptySurvey(detail);
+  if (!plot.survey) plot.survey = blank;
+  if (!plot.survey.trees) plot.survey.trees = blank.trees;
+  detail.species.forEach(({ name }) => {
+    if (!plot.survey.trees[name]) plot.survey.trees[name] = blank.trees[name];
+  });
+  if (!plot.survey.cut) plot.survey.cut = blank.cut;
 }
 
 async function loadDetail(subId, plotId) {
@@ -477,7 +486,8 @@ function recalculateSurvey() {
     let speciesCount = 0;
     let speciesVolume = 0;
     schema.diameters.forEach((dbh) => {
-      const values = survey.trees[name][dbh];
+      // 兜底：树种被参数换成固定列后，老数据里可能没有该树种/径阶，按 0 计而不是抛异常
+      const values = survey.trees[name]?.[dbh] || { height: null, count: 0 };
       const unit = unitVolume(schema.species[name], dbh, values.height);
       const volume = round3(unit * (values.count || 0));
       speciesCount += values.count || 0;
@@ -566,10 +576,14 @@ function updateSurveyInput(input) {
   } else if (type === 'count') {
     const value = Math.max(0, Math.round(Number(input.value) || 0));
     input.value = value;
+    if (!survey.trees[species]) survey.trees[species] = {};
+    if (!survey.trees[species][dbh]) survey.trees[species][dbh] = { height: null, count: 0 };
     survey.trees[species][dbh].count = value;
   } else {
     const value = input.value === '' ? null : Math.max(0, Number(input.value) || 0);
     input.value = value ?? '';
+    if (!survey.trees[species]) survey.trees[species] = {};
+    if (!survey.trees[species][dbh]) survey.trees[species][dbh] = { height: null, count: 0 };
     survey.trees[species][dbh].height = value;
   }
   recalculateSurvey();

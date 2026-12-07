@@ -39,6 +39,7 @@ _pp = _local_module("param_parser")
 _workbook = _local_module("workbook")
 _export = _local_module("export_xlsx")
 calculate_summary = _calc.calculate_summary
+survey_view = _calc.survey_view
 haversine_distance = _calc.haversine_distance
 default_params = _pp.default_params
 public_params = _pp.public_params
@@ -104,7 +105,7 @@ MIGRATIONS = (
 # 静态资源版本：每次发版递增，模板把它拼到 ?v= 上。
 # 原因：Capacitor WebView 会把 app.js 缓存到本地，HTML 改了但 JS 还是旧的 →
 # 旧页面继续 POST 已删除的 /api/login，拿到 404 HTML 就报 "is not valid JSON"。
-ASSET_VERSION = "v1.6"
+ASSET_VERSION = "v1.6.1"
 
 
 def parse_blob(filename, blob):
@@ -285,7 +286,9 @@ def create_app(prefix="", test_config=None):
         ).fetchall()
 
     def plot_json(row, schema=None, visible=None):
-        survey = json.loads(row["survey_json"] or "{}")
+        stored = json.loads(row["survey_json"] or "{}")
+        # 读时投影：参数「调查树种」换列后老样地缺新树种的键，前端按新列取数会崩（v1.6.1）
+        survey = survey_view(stored, schema, visible or []) if schema is not None else stored
         track = json.loads(row["track_json"] or "[]")
         photos = get_db().execute(
             "SELECT * FROM photos WHERE plot_id = ? ORDER BY id DESC", (row["id"],)
@@ -295,7 +298,7 @@ def create_app(prefix="", test_config=None):
             "subcompartment_id": row["subcompartment_id"],
             "plot_no": row["plot_no"],
             "survey": survey,
-            "has_survey": survey_filled(survey),
+            "has_survey": survey_filled(stored),
             "track": track,
             "track_distance": haversine_distance(track),
             "photos": [photo_json(photo) for photo in photos],
