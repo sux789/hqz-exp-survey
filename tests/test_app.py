@@ -174,6 +174,12 @@ class WorkbookTests(unittest.TestCase):
         mixed = composition_ten({"a": 3.4, "b": 3.3, "c": 3.3})
         self.assertEqual(sum(int(v) for v, _ in re.findall(r"(\d+)([^\d]+)", mixed)), 10)
         self.assertEqual(composition_ten({"a": 0, "b": 2}), "10b")
+        # 树种数 1..9 时系数合计必须恒为 10（含全并列、需要扣减的极端）
+        for count in range(1, 10):
+            volumes = {chr(0x4E00 + index): 1 for index in range(count)}   # 汉字名，避免与系数数字混淆
+            text = composition_ten(volumes)
+            total = sum(int(value) for value, _ in re.findall(r"(\d+)([^\d]+)", text))
+            self.assertEqual(total, 10, f"{count} 个树种 → {text}")
 
     def test_species_order_by_after_volume_with_fallbacks(self):
         """v1.6.3：列序按作业后蓄积降序；并列/全 0 各自回退，不按名字乱排（C23）。"""
@@ -613,14 +619,18 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.get_json())
 
         detail = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
-        self.assertEqual([item["name"] for item in detail["species"]], ["云南松", "油杉"])
+        # v1.7.1：组成改成「5云南松5油杉」后，旧数据里的「其他阔叶」不再被静默隐藏——
+        # 它作为第 3 列保留（不丢数据），要移走就手动换槽位
+        self.assertEqual([item["name"] for item in detail["species"]],
+                         ["云南松", "其他阔叶", "油杉"])
         plot = detail["plots"][0]
         trees = plot["survey"]["trees"]
         self.assertIn("6", trees["油杉"])                    # 新列有骨架，不再是 undefined
         self.assertEqual(trees["油杉"]["6"], {"height": None, "count": 0})
         self.assertEqual(trees["云南松"]["6"], {"height": 8, "count": 2})
+        self.assertEqual(trees["其他阔叶"]["6"], {"height": 8, "count": 1})
         self.assertTrue(plot["has_survey"])
-        self.assertEqual(plot["summary"]["plot_count"], 2)
+        self.assertEqual(plot["summary"]["plot_count"], 3)
 
     def test_survey_slots_freeze_and_switch(self):
         """v1.7：树种槽位首次打开即固化，录入不再重排；下拉换槽位才改列序（C23 修订）。
@@ -673,13 +683,40 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(detail["fields"]["composition"], "9云南松1其他阔叶")
         self.assertEqual(detail["slots"], ["云南松", "其他阔叶", "油杉"])
 
+    def test_slots_expand_to_keep_all_filled_species(self):
+        """v1.7.1：v1.6 时代填了 4 个树种的样地，打开时自动扩到 4 槽，汇总与历史一致。
+
+        反例：硬砍成 3 列会让第 4 个树种（实测最多 46 株）从样地株数/蓄积里消失，
+        已上报的数据凭空变小。
+        """
+        project = self.upload("四树种旧数据.xlsx", workbook_with_params([
+            ["调查树种", "云南松 油杉 其他阔叶 栎类", "树种", "", "", ""],
+        ]))
+        sub_id = self.client.get(
+            f"/api/projects/{project['id']}").get_json()["subcompartments"][0]["id"]
+        # 不先 GET：模拟 v1.6 时代已填 4 个树种、slots_json 仍为空的老样地
+        response = self.client.put(f"/api/subcompartments/{sub_id}/survey", json={
+            "trees": {"云南松": {"6": {"height": 8, "count": 2}},
+                      "油杉": {"6": {"height": 9, "count": 2}},
+                      "其他阔叶": {"6": {"height": 8, "count": 2}},
+                      "栎类": {"6": {"height": 8, "count": 2}}},
+            "cut": {},
+        })
+        self.assertEqual(response.status_code, 200, response.get_json())
+        detail = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        self.assertEqual(len(detail["slots"]), 4)
+        self.assertEqual(set(detail["slots"]), {"云南松", "油杉", "其他阔叶", "栎类"})
+        # 4 个树种的 8 株全部计入，一个不少
+        self.assertEqual(detail["plots"][0]["summary"]["plot_count"], 8)
+        self.assertEqual(len(detail["species"]), 4)
+
     def test_slot_api_validates_choice(self):
-        """v1.7：槽位只能是本小班调查树种、不能重复、必须 3 项。"""
+        """v1.7：槽位只能是本小班调查树种、不能重复、至少 3 项。"""
         sub_id = self.first_sub()          # XP-01 组成 9云南松1其他阔叶 → 候选 2 个
         cases = [
             (["云南松", "栎类", None], "不在本小班的调查树种里"),
             (["云南松", "云南松", None], "不能占两个槽位"),
-            (["云南松"], "槽位必须是 3 项"),
+            (["云南松"], "槽位至少 3 项"),
         ]
         for slots, expected in cases:
             with self.subTest(expected=expected):

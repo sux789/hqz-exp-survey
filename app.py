@@ -110,7 +110,7 @@ MIGRATIONS = (
 # 静态资源版本：每次发版递增，模板把它拼到 ?v= 上。
 # 原因：Capacitor WebView 会把 app.js 缓存到本地，HTML 改了但 JS 还是旧的 →
 # 旧页面继续 POST 已删除的 /api/login，拿到 404 HTML 就报 "is not valid JSON"。
-ASSET_VERSION = "v1.7.0"
+ASSET_VERSION = "v1.7.1"
 
 
 def parse_blob(filename, blob):
@@ -337,11 +337,26 @@ def create_app(prefix="", test_config=None):
             raise WorkbookError("小班不存在")
         return row
 
+    def slot_candidates(all_species, schema, stored_names):
+        """下拉候选 = 参数「调查树种」+ 旧数据里已存在、且样地表有材积公式的树种。
+
+        后半个条件是 v1.7.1 的兜底：参数换过、组成改过之后，老数据里可能留着
+        当前候选集之外的树种；不把它们并进来，读取和保存都会把它悄悄丢掉。
+        """
+        names = [item["name"] for item in all_species]
+        for name in sorted(stored_names):
+            if name in schema["species"] and name not in names:
+                names.append(name)
+        return names
+
     def sub_detail(row):
         schema = json.loads(row["schema_json"])
         all_species = survey_species(json.loads(row["species_json"]), params_of(row))
-        candidates = [item["name"] for item in all_species]
         plot_rows = plots_of(row["id"])
+        stored_names = set()
+        for plot in plot_rows:
+            stored_names.update((json.loads(plot["survey_json"] or "{}").get("trees") or {}).keys())
+        candidates = slot_candidates(all_species, schema, stored_names)
         # 先用全集投影一次，才能算出「作业后蓄积」来决定默认槽位顺序
         plots = [plot_json(plot, schema, candidates, candidates) for plot in plot_rows]
         after_volumes = {}
@@ -356,7 +371,15 @@ def create_app(prefix="", test_config=None):
         chosen = set(default_order)
         default_order += [name for name in candidates if name not in chosen]
         stored = json.loads(row["slots_json"] or "[]") if "slots_json" in row.keys() else []
-        slots = normalize_slots(stored, default_order, candidates)
+        # 已填过数据的树种必须留在槽位里：v1.6 时代有样地填了 4 个树种，硬砍成 3 列会让
+        # 第 4 个树种的株数/蓄积从汇总里消失（已上报数据变小）——v1.7.1
+        filled = set()
+        for plot in plots:
+            for name, rows in (plot["survey"].get("trees") or {}).items():
+                if any((v or {}).get("count") or (v or {}).get("height")
+                       for v in (rows or {}).values()):
+                    filled.add(name)
+        slots = normalize_slots(stored, default_order, candidates, filled, SLOT_COUNT)
         if slots != stored:
             # 首次打开就把 3 个槽位固化：之后列由槽位决定，不随录入变化（C23）
             db = get_db()
@@ -365,6 +388,8 @@ def create_app(prefix="", test_config=None):
                            (json.dumps(slots, ensure_ascii=False), row["id"]))
         visible = [name for name in slots if name]
         by_name = {item["name"]: item for item in all_species}
+        for name in candidates:      # 旧数据补进来的树种没有组成系数，按普通列显示
+            by_name.setdefault(name, {"name": name, "coefficient": None})
         species = [by_name[name] for name in visible]
         if visible != candidates:
             plots = [plot_json(plot, schema, visible, candidates) for plot in plot_rows]
@@ -607,8 +632,9 @@ def create_app(prefix="", test_config=None):
         if not isinstance(payload, dict):
             raise WorkbookError("调查数据格式不正确")
         schema = json.loads(row["schema_json"])
-        all_names = [item["name"]
-                     for item in survey_species(json.loads(row["species_json"]), params_of(row))]
+        # 白名单 = 样地表全部树种（有材积公式即可存），不只参数里的几种：
+        # 参数换过之后老数据里的树种也要能原样回写，不能因为「不在当前候选」就被裁掉
+        all_names = list(schema["species"])
         # 槽位树种 = 统计/导出/显示口径；换下槽位的树种数据仍保留在库里，只是不算进汇总（C21/C23）
         stored = json.loads(row["slots_json"] or "[]") if "slots_json" in row.keys() else []
         visible = ([name for name in stored if name]
@@ -618,7 +644,7 @@ def create_app(prefix="", test_config=None):
         if not isinstance(raw_trees, dict) or not isinstance(raw_cut, dict):
             raise WorkbookError("调查数据格式不正确")
         if set(raw_trees) - set(all_names):
-            raise WorkbookError("调查数据包含不在本小班调查树种里的树种")
+            raise WorkbookError("调查数据包含样地表里没有材积公式的树种")
         diameters = {str(value) for value in schema["diameters"]}
         trees = {}
         # 槽位树种必留完整骨架（页面按槽位渲染）；被挤下槽位的候选树种只要有数据就原样保留，
@@ -807,18 +833,20 @@ def create_app(prefix="", test_config=None):
     @bp.put("/api/subcompartments/<int:sub_id>/slots")
     @auth.login_required
     def save_slots(sub_id):
-        """v1.7：改调查页的 3 个树种槽位（列头下拉）。
-
-        换下来的树种数据要**当场清空**（该小班所有样地），否则页面只显示 3 列、
-        统计/导出却还带着隐藏树种的数据，两个口径会打架。空槽（null）是合法状态。
-        """
+        """v1.7：改调查页的树种槽位（列头下拉）。空槽（null）合法，换出槽位不删数据。"""
         row = get_subcompartment(sub_id)
         payload = request.get_json(silent=True) or {}
         raw = payload.get("slots")
-        if not isinstance(raw, list) or len(raw) != SLOT_COUNT:
-            raise WorkbookError(f"槽位必须是 {SLOT_COUNT} 项")
-        candidates = [item["name"]
-                      for item in survey_species(json.loads(row["species_json"]), params_of(row))]
+        all_species = survey_species(json.loads(row["species_json"]), params_of(row))
+        stored_names = set()
+        for plot in plots_of(sub_id):
+            stored_names.update((json.loads(plot["survey_json"] or "{}").get("trees") or {}).keys())
+        candidates = slot_candidates(all_species, json.loads(row["schema_json"]), stored_names)
+        if not isinstance(raw, list) or len(raw) < SLOT_COUNT:
+            raise WorkbookError(f"槽位至少 {SLOT_COUNT} 项")
+        # 槽位数上限 = max(3, 候选数)：候选只有 2 个时也允许 3 项（含空槽）
+        if len(raw) > max(SLOT_COUNT, len(candidates)):
+            raise WorkbookError("槽位数量超过了本小班的调查树种上限")
         slots = []
         seen = set()
         for name in raw:

@@ -107,26 +107,39 @@ def order_species_by_after(species, after_volumes):
 SLOT_COUNT = 3
 
 
-def normalize_slots(stored, default_order, candidates, size=SLOT_COUNT):
-    """调查页固定 size 个树种槽位（v1.7）。
+def normalize_slots(stored, default_order, candidates, required=(), min_size=SLOT_COUNT):
+    """调查页的树种槽位（v1.7 / v1.7.1）。
 
-    已显式设置过（长度正好 = size）就原样保留——空槽是合法状态，外业可以只用 2 个树种；
-    只把不在候选集合里的、重复的树种清成空槽。
-    从未设置过才按 default_order 依次填满（默认顺序 = 作业后蓄积降序，无数据按组成系数）。
+    槽位数不是死 3：**首次固化时**若该班已有 N 个树种填过数据，槽位就扩到 N
+    （老样地在 v1.6 时代可能填了 4 个树种，硬砍成 3 列会让第 4 个树种的株数/蓄积
+    从汇总里凭空消失）。用户手动设过槽位之后一律尊重用户选择，不再强行拉回。
+
+    required 按 default_order 过滤，保证列序稳定（set 迭代无序会让列随机跳）。
     """
     allowed = set(candidates)
-    if isinstance(stored, list) and len(stored) == size:
-        slots = []
-        seen = set()
-        for name in stored:
-            if isinstance(name, str) and name in allowed and name not in seen:
-                slots.append(name)
-                seen.add(name)
-            else:
-                slots.append(None)
-        return slots
+    needed = [name for name in default_order
+              if name in set(required) and name in allowed]
+    size = max(SLOT_COUNT, min_size)
+    configured = isinstance(stored, list) and len(stored) >= SLOT_COUNT
     slots = []
     seen = set()
+    for name in (stored or []):
+        if isinstance(name, str) and name in allowed and name not in seen:
+            slots.append(name)
+            seen.add(name)
+        else:
+            slots.append(None)
+    if not configured:
+        # 首次固化：有数据的树种全部进来，槽位数随之下限抬高
+        size = max(size, len(needed))
+        for name in needed:
+            if name in seen:
+                continue
+            if None in slots:
+                slots[slots.index(None)] = name
+            else:
+                slots.append(name)
+            seen.add(name)
     for name in default_order:
         if len(slots) >= size:
             break
