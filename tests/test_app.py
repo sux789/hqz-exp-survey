@@ -127,10 +127,12 @@ class WorkbookTests(unittest.TestCase):
             "cut": {"6": 2},
         }
         summary = calculate_summary(survey, parsed["schema"], ["云南松", "其他阔叶"])
-        self.assertEqual(summary["plot_count"], 4)
-        self.assertEqual(summary["total_volume"], 0.05)
-        self.assertEqual(summary["per_hectare_count"], 60)
-        self.assertEqual(summary["per_hectare_volume"], 0.75)
+        # v1.8.6：样地株数 = 活立木 4 + 采伐 2；蓄积同理含采伐（0.05 + 0.025）
+        self.assertEqual(summary["standing_count"], 4)
+        self.assertEqual(summary["plot_count"], 6)
+        self.assertEqual(summary["total_volume"], 0.075)
+        self.assertEqual(summary["per_hectare_count"], 90)
+        self.assertEqual(summary["per_hectare_volume"], 1.125)
         self.assertEqual(summary["cut_count"], 2)
 
     def test_summary_after_cutting_uses_plot_volume_and_composition(self):
@@ -148,18 +150,20 @@ class WorkbookTests(unittest.TestCase):
             "cut": {"6": 2, "50": 2},   # 50 径阶没有调查株数 → 不参与树种分摊
         }
         summary = calculate_summary(survey, schema, ["云南松", "其他阔叶"])
-        self.assertEqual(summary["plot_count"], 6)
+        self.assertEqual(summary["standing_count"], 6)          # 活立木 = 保留
+        self.assertEqual(summary["plot_count"], 10)             # 伐前 = 6 + 4
         self.assertEqual(summary["cut_count"], 4)
-        self.assertEqual(summary["remaining_count"], 2)
-        self.assertEqual(summary["per_mu_count_after"], 2.0)     # (6-4)*15/15
-        self.assertEqual(summary["count_intensity"], 66.67)      # 4/6，2 位小数
+        self.assertEqual(summary["remaining_count"], 6)         # 保留株数就是活立木
+        self.assertEqual(summary["per_mu_count_after"], 6.0)    # 6*15/15
+        self.assertEqual(summary["count_intensity"], 40.0)      # 4/(6+4)，2 位小数
         self.assertIsNone(summary["small_class_cut_count"])      # 没传小班面积 → 不折算
         # 径阶 6 采伐 2 株按 2:2 分摊 → 各 1 株，蓄积只用样地单株材积
         expected_cut_volume = unit_volume(kun, 6, 8) + unit_volume(other, 6, 8)
         self.assertEqual(summary["plot_cut_volume"], round_half_up(expected_cut_volume, 3))
+        # 蓄积强度的分母是伐前蓄积（活立木 + 采伐），与株数强度同源
         self.assertAlmostEqual(
             summary["volume_intensity"],
-            expected_cut_volume / summary["total_volume"] * 100,
+            expected_cut_volume / (summary["standing_volume"] + expected_cut_volume) * 100,
             delta=0.006,
         )
         # 传面积才折算：小班采伐株数 = 每亩采伐株数 × 小班面积
@@ -171,6 +175,40 @@ class WorkbookTests(unittest.TestCase):
         parts = re.findall(r"(\d+)([^\d]+)", summary["composition_after"])
         self.assertEqual(sum(int(value) for value, _ in parts), 10)
         self.assertEqual({name for _, name in parts}, {"云南松", "其他阔叶"})
+
+    def test_plot_count_is_pre_cut_standing_plus_cut(self):
+        """v1.8.6 口径回归：样地株数 = 活立木（保留）+ 采伐；保留株数 = 活立木；
+        株数强度 = 采伐 ÷ (活立木 + 采伐)。
+
+        真实现场（YJ-1720 样地 2）：活立木 98 株、采伐 23 株 → 样地 121 株、保留 98 株、
+        强度 19.01%，与设计总表该小班的 19% 对得上；旧口径 23÷98=23.47% 对不上。
+        """
+        parsed = parse_workbook(SAMPLE)
+        schema = parsed["schema"]
+        kun = schema["species"]["云南松"]
+        survey = {
+            "plot_no": "2",
+            "trees": {"云南松": {"8": {"height": 8, "count": 60},
+                                 "10": {"height": 9, "count": 38}}},
+            "cut": {"8": 15, "10": 8},
+        }
+        summary = calculate_summary(survey, schema, ["云南松"], 244.3)
+        self.assertEqual(summary["standing_count"], 98)
+        self.assertEqual(summary["plot_count"], 121)
+        self.assertEqual(summary["remaining_count"], 98)
+        self.assertEqual(summary["per_hectare_count"], 121 * schema["area_factor"])
+        self.assertEqual(summary["per_mu_count_after"], round_half_up(98 * schema["area_factor"] / 15, 1))
+        self.assertEqual(summary["count_intensity"], 19.01)        # 23 ÷ 121
+        self.assertEqual(summary["small_class_cut_count"], round_half_up(23 * 244.3, 0))
+        # 平均胸径按伐前总体（含采伐径阶），不能只算活立木
+        expected_dbh = math.sqrt((60 * 64 + 38 * 100 + 15 * 64 + 8 * 100) / 121)
+        self.assertAlmostEqual(summary["average_dbh"], expected_dbh, places=6)
+        # 采伐蓄积、蓄积强度与伐前蓄积同源
+        cut_volume = (unit_volume(kun, 8, 8) * 15) + (unit_volume(kun, 10, 9) * 8)
+        self.assertEqual(summary["plot_cut_volume"], round_half_up(cut_volume, 3))
+        self.assertEqual(summary["total_volume"], round_half_up(summary["standing_volume"] + cut_volume, 3))
+        self.assertAlmostEqual(summary["volume_intensity"],
+                               cut_volume / summary["total_volume"] * 100, delta=0.01)
 
     def test_composition_ten_rounds_to_exactly_ten(self):
         self.assertEqual(composition_ten({"a": 9, "b": 1}), "9a1b")
@@ -905,11 +943,12 @@ class ApiTests(unittest.TestCase):
         }
         response = self.client.put(f"/api/subcompartments/{sub_id}/survey", json=payload)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()["summary"]["total_volume"], 0.05)
+        # v1.8.6：样地蓄积是伐前（活立木 0.05 + 采样地材积口径的采伐蓄积）
+        self.assertEqual(response.get_json()["summary"]["total_volume"], 0.075)
         saved = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
         self.assertEqual(len(saved["plots"]), 1)                 # 上传即自带一块样地
         self.assertEqual(saved["plots"][0]["plot_no"], "1")      # 默认样地号 1
-        self.assertEqual(saved["plots"][0]["summary"]["plot_count"], 4)
+        self.assertEqual(saved["plots"][0]["summary"]["plot_count"], 6)
         self.assertTrue(saved["plots"][0]["has_survey"])
         payload["trees"]["云南松"]["6"]["count"] = 1.5
         response = self.client.put(f"/api/subcompartments/{sub_id}/survey", json=payload)
@@ -1015,7 +1054,7 @@ class ApiTests(unittest.TestCase):
         plots = self.client.get(f"/api/subcompartments/{sub_id}").get_json()["plots"]
         self.assertEqual([plot["plot_no"] for plot in plots], ["1", "2"])
         self.assertEqual(plots[0]["summary"]["plot_count"], 2)
-        self.assertEqual(plots[1]["summary"]["plot_count"], 3)
+        self.assertEqual(plots[1]["summary"]["plot_count"], 4)   # 伐前 = 活立木 3 + 采伐 1
         self.assertEqual(plots[1]["summary"]["cut_count"], 1)
         self.assertTrue(all(plot["has_survey"] for plot in plots))
 
@@ -1274,9 +1313,9 @@ class ExportTests(unittest.TestCase):
         self.assertIn("弥勒村", values)
         # 明细行：6 径阶 2 株 × 2 树种
         self.assertEqual(values.count("云南松"), 1)
-        # 汇总：样地 4 株、蓄积 0.05（与 App 同一套口径）
-        self.assertIn(4, values)
-        self.assertIn(0.05, values)
+        # 汇总：样地（伐前）6 株、蓄积 0.075（活立木 4 株/0.05 + 采伐 2 株/0.025，与 App 同一套口径）
+        self.assertIn(6, values)
+        self.assertIn(0.075, values)
         self.assertIn(3, values)          # 照片数
         self.assertIn(2, values)          # 轨迹点数
 

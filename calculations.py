@@ -152,12 +152,20 @@ def normalize_slots(stored, default_order, candidates, required=(), min_size=SLO
 
 
 def calculate_summary(survey, schema, visible_species, area=None):
+    """统计区口径（v1.8.6 起，以「活立木 + 采伐 = 伐前」为基准）。
+
+    外业每木检尺记的是**保留下来的活立木**，采伐木另在「采伐」栏按径阶记株数；
+    因此样地株数（伐前）= 活立木株数 + 采伐株数，保留株数就是活立木株数。
+    不能用「样地株数 = 活立木」再减采伐（那会把保留株数算小一截，株数强度也偏高：
+    实测 YJ-1720 样地 2 活立木 98 / 采伐 23，正确强度 23÷121=19.01%，与小班设计 19% 一致，
+    旧口径 23÷98=23.47% 与小班对不上）。
+    """
     trees = survey.get("trees", {})
     cut = survey.get("cut", {})
     species_totals = {}
-    plot_count = 0
+    standing_count = 0        # 活立木（= 保留）株数
     weighted_dbh_squares = 0.0
-    total_volume = 0.0
+    standing_volume = 0.0
 
     for name in visible_species:
         params = schema["species"][name]
@@ -172,10 +180,10 @@ def calculate_summary(survey, schema, visible_species, area=None):
             row_volume = diameter_volume(params, dbh, height, row_count)
             count += row_count
             volume += row_volume
-            plot_count += row_count
+            standing_count += row_count
             weighted_dbh_squares += row_count * dbh * dbh
         volume = round_half_up(volume, 3)
-        total_volume += volume
+        standing_volume += volume
         species_totals[name] = {"count": count, "volume": volume}
 
     cut_count = 0
@@ -184,6 +192,8 @@ def calculate_summary(survey, schema, visible_species, area=None):
         count = int(cut.get(str(dbh)) or 0)
         cut_count += count
         cut_volume += cutting_volume(schema["cut"], count)
+        # 采伐木也是伐前样地里的树，平均胸径按伐前总体算，采伐径阶的株数同样进加权
+        weighted_dbh_squares += count * dbh * dbh
 
     # 抚育后 = 伐前 − 按径阶株数比例分摊到树种的采伐量。
     # 采伐蓄积的分母口径仍是工作簿的采伐公式（cut_volume），与树种组成分摊口径分开，
@@ -214,34 +224,44 @@ def calculate_summary(survey, schema, visible_species, area=None):
         }
 
     factor = schema.get("area_factor", 15.0)
-    total_volume = round_half_up(total_volume, 3)
     cut_volume = round_half_up(cut_volume, 3)
-    remaining_count = plot_count - cut_count
+    allocated_cut_volume = round_half_up(allocated_cut_volume, 3)
+    # 伐前 = 活立木（保留）+ 采伐。统计区「样地株数」「每公顷株数/蓄积」「平均胸径」
+    # 与两项强度全部按伐前口径，才能和设计总表的「小班株数/株数强度」对得上。
+    pre_cut_count = standing_count + cut_count
+    pre_cut_volume = round_half_up(standing_volume + allocated_cut_volume, 3)
     return {
         "species": species_totals,
-        "plot_count": plot_count,
-        "average_dbh": math.sqrt(weighted_dbh_squares / plot_count) if plot_count else 0.0,
-        "total_volume": total_volume,
-        "per_hectare_count": round_half_up(plot_count * factor, 3),
-        "per_hectare_volume": round_half_up(total_volume * factor, 3),
+        # 活立木 = 外业每木检尺录入的株数，也就是采伐后保留的株数
+        "standing_count": standing_count,
+        "standing_volume": round_half_up(standing_volume, 3),
+        # 「样地株数」「样地蓄积」= 伐前（活立木 + 采伐）
+        "pre_cut_count": pre_cut_count,
+        "pre_cut_volume": pre_cut_volume,
+        "plot_count": pre_cut_count,
+        "total_volume": pre_cut_volume,
+        "average_dbh": math.sqrt(weighted_dbh_squares / pre_cut_count) if pre_cut_count else 0.0,
+        "per_hectare_count": round_half_up(pre_cut_count * factor, 3),
+        "per_hectare_volume": round_half_up(pre_cut_volume * factor, 3),
         "cut_count": cut_count,
         "cut_volume": cut_volume,
         # 样地口径采伐蓄积：Σ(采伐株数 × 该径阶单株材积)，与伐前蓄积同源、可勾稽。
         # 工作簿的采伐公式 a·n^exponent 是按「小班采伐株数」标定的幂函数，样地只采几株时
         # 会严重低估（实测 5 株只剩 0.005 m³，蓄积强度 0.2%），故强度不能用它。
-        "plot_cut_volume": round_half_up(allocated_cut_volume, 3),
-        # 作业后（采伐后保留）每亩株数：1 公顷 = 15 亩，先按系数折成每公顷再 ÷15
-        "remaining_count": remaining_count,
-        "per_mu_count_after": round_half_up(remaining_count * factor / 15, 1),
-        # 强度保留 2 位：株数强度 = 采伐株数 ÷ 样地总株数；蓄积强度 = 采伐蓄积 ÷ 样地蓄积（v1.7.2）
-        "count_intensity": round_half_up(cut_count / plot_count * 100, 2) if plot_count else 0.0,
-        "volume_intensity": round_half_up(allocated_cut_volume / total_volume * 100, 2) if total_volume else 0.0,
+        "plot_cut_volume": allocated_cut_volume,
+        # 作业后（采伐后保留）每亩株数 = 活立木株数折算，1 公顷 = 15 亩
+        "remaining_count": standing_count,
+        "per_mu_count_after": round_half_up(standing_count * factor / 15, 1),
+        # 强度保留 2 位，分母一律是伐前（v1.8.6）：
+        #   株数强度 = 采伐株数 ÷ (活立木 + 采伐株数)；蓄积强度 = 采伐蓄积 ÷ (活立木 + 采伐蓄积)
+        "count_intensity": round_half_up(cut_count / pre_cut_count * 100, 2) if pre_cut_count else 0.0,
+        "volume_intensity": round_half_up(allocated_cut_volume / pre_cut_volume * 100, 2) if pre_cut_volume else 0.0,
         # 小班采伐株数 = 每亩采伐株数 × 小班面积（亩）；样地面积 = 15/area_factor 亩，缺面积时为 None
         "small_class_cut_count": (
             round_half_up(cut_count * factor / 15 * float(area), 0) if area else None
         ),
         "species_after": species_after,
-        "allocated_cut_volume": round_half_up(allocated_cut_volume, 3),
+        "allocated_cut_volume": allocated_cut_volume,
         "composition_after": composition_ten({name: item["volume"] for name, item in species_after.items()}),
     }
 

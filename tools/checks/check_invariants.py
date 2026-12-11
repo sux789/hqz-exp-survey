@@ -68,12 +68,15 @@ def _volume_totals_reconcile(c: Ctx):
     for project in _projects(c):
         summary = project["probe_summary"]
         species_total = round_half_up(sum(item["volume"] for item in summary["species"].values()), 3)
-        if not c.near(summary["total_volume"], species_total):
-            return False, f"{project['filename']} 总蓄积不等于树种蓄积和"
-        expected_per_ha = round_half_up(species_total * project["area_factor"], 3)
+        # 样地蓄积 = 伐前 = 活立木（树种蓄积和）+ 样地采伐蓄积（v1.8.6 口径）
+        cut_total = round_half_up(float(summary.get("allocated_cut_volume") or 0.0), 3)
+        expected_total = round_half_up(species_total + cut_total, 3)
+        if not c.near(summary["total_volume"], expected_total):
+            return False, f"{project['filename']} 总蓄积不等于树种蓄积和 + 采伐蓄积"
+        expected_per_ha = round_half_up(expected_total * project["area_factor"], 3)
         if not c.near(summary["per_hectare_volume"], expected_per_ha):
             return False, f"{project['filename']} 每公顷蓄积勾稽失败"
-        details.append(f"{project['filename']}={species_total}")
+        details.append(f"{project['filename']}={expected_total}")
     return True, "; ".join(details)
 
 

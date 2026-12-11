@@ -188,12 +188,13 @@ def _sheet_for(wb, sub, schema, filename, used):
                        for params in [schema["species"].get(item["name"]) or {}]
                        if params.get("borrowed_from")})
     summary_rows = [
-        ("样地株数", summary["plot_count"], "株"),
-        ("样地蓄积", summary["total_volume"], "m³"),
+        # v1.8.6 口径：样地株数/蓄积是伐前（活立木 + 采伐），保留株数就是活立木
+        ("样地株数（伐前）", summary["plot_count"], "株"),
+        ("样地蓄积（伐前）", summary["total_volume"], "m³"),
         ("平均胸径", round(summary["average_dbh"], 2), "cm"),
         ("每公顷株数", summary["per_hectare_count"], "株/hm²"),
         ("每公顷蓄积", summary["per_hectare_volume"], "m³/hm²"),
-        ("保留株数", summary["remaining_count"], "株"),
+        ("保留株数（活立木）", summary["remaining_count"], "株"),
         ("作业后每亩株数", summary["per_mu_count_after"], "株/亩"),
         ("小班采伐株数", summary["small_class_cut_count"] if summary["small_class_cut_count"] is not None else "", "株"),
         ("株数强度", summary["count_intensity"], "%"),

@@ -496,7 +496,7 @@ function renderSurveyTable() {
   });
   html += '</tr></tbody>';
   $('#surveyTable').innerHTML = html;
-  $('#formulaNote').textContent = `单株材积 V = ROUND(a × D^b × H^c, 3)，径阶蓄积 = 单株材积 × 株数；每公顷换算系数 ${state.detail.schema.area_factor}，每亩 = 每公顷 ÷ 15。统计区采伐蓄积与两项强度按样地实测口径（采伐株数 × 单株材积、÷ 伐前同口径），表中「采伐蓄积」列仍按工作簿原公式；抚育后树种组成按径阶株数比例分摊后以蓄积凑十。`;
+  $('#formulaNote').textContent = `单株材积 V = ROUND(a × D^b × H^c, 3)，径阶蓄积 = 单株材积 × 株数；每公顷换算系数 ${state.detail.schema.area_factor}，每亩 = 每公顷 ÷ 15。样地株数 = 活立木（保留）株数 + 采伐株数，即伐前；株数强度 = 采伐 ÷ 伐前株数，蓄积强度 = 采伐蓄积 ÷ 伐前蓄积（采伐蓄积按采伐株数 × 单株材积，表中「采伐蓄积」列仍按工作簿原公式）；抚育后树种组成按径阶株数比例分摊后以蓄积凑十。`;
 }
 
 /**
@@ -666,6 +666,8 @@ function recalculateSurvey() {
     const volume = count ? schema.cut.a * Math.pow(count, schema.cut.exponent) : 0;
     cutCount += count;
     cutVolume += volume;
+    // 采伐木也是伐前样地里的树：平均胸径按伐前总体加权
+    weightedSquares += count * dbh * dbh;
     $(`#cut-volume-${dbh}`).textContent = volume.toFixed(3);
   });
   // 采伐只记到径阶：同径阶内按各树种株数比例分摊，得到各树种采伐量（与后端同一口径）
@@ -693,21 +695,26 @@ function recalculateSurvey() {
   });
   $('#cut-count-total').textContent = cutCount;
   $('#cut-volume-total').textContent = cutVolume.toFixed(3);
-  $('#summaryCount').textContent = plotCount;
-  $('#summaryDbh').textContent = (plotCount ? Math.sqrt(weightedSquares / plotCount) : 0).toFixed(1);
-  $('#summaryPerHaCount').textContent = round3(plotCount * schema.area_factor);
-  $('#summaryPerHaVolume').textContent = round3(allVolume * schema.area_factor).toFixed(3);
-  const remainingCount = plotCount - cutCount;
+  // v1.8.6 口径：外业每木检尺记的是保留的活立木，采伐木另记一栏 ⇒ 伐前 = 活立木 + 采伐。
+  // plotCount 是活立木（= 保留）株数，样地株数/每公顷/强度一律用伐前，和设计总表对得上。
+  const standingCount = plotCount;
+  const standingVolume = allVolume;
+  const preCutCount = standingCount + cutCount;
+  const preCutVolume = allVolume + plotCutVolume;
+  $('#summaryCount').textContent = preCutCount;
+  $('#summaryDbh').textContent = (preCutCount ? Math.sqrt(weightedSquares / preCutCount) : 0).toFixed(1);
+  $('#summaryPerHaCount').textContent = round3(preCutCount * schema.area_factor);
+  $('#summaryPerHaVolume').textContent = round3(preCutVolume * schema.area_factor).toFixed(3);
   const smallClassArea = Number(state.detail.fields?.area) || 0;
   // 小班采伐株数 = 每亩采伐株数 × 小班面积；没有面积字段时显示「—」，不硬编 0
   const smallClassCut = smallClassArea
     ? Math.round(cutCount * schema.area_factor / 15 * smallClassArea)
     : null;
-  $('#summaryRemaining').textContent = remainingCount;
-  $('#summaryPerMuAfter').textContent = formatPerMu(remainingCount * schema.area_factor / 15);
+  $('#summaryRemaining').textContent = standingCount;
+  $('#summaryPerMuAfter').textContent = formatPerMu(standingCount * schema.area_factor / 15);
   $('#summarySmallClassCut').textContent = smallClassCut == null ? '—' : smallClassCut;
-  $('#summaryCountIntensity').textContent = (plotCount ? cutCount / plotCount * 100 : 0).toFixed(2);
-  $('#summaryVolumeIntensity').textContent = (allVolume ? plotCutVolume / allVolume * 100 : 0).toFixed(2);
+  $('#summaryCountIntensity').textContent = (preCutCount ? cutCount / preCutCount * 100 : 0).toFixed(2);
+  $('#summaryVolumeIntensity').textContent = (preCutVolume ? plotCutVolume / preCutVolume * 100 : 0).toFixed(2);
   $('#summaryComposition').textContent = compositionTen(afterVolumes) || '—';
 }
 
