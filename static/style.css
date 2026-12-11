@@ -107,6 +107,10 @@ input:focus, select:focus { border-color: var(--green-2); box-shadow: 0 0 0 3px 
 .summary-strip .accent strong { color: var(--amber); font-size: 16px; line-height: 1.35; }
 .summary-strip .accent span { color: #8c6c43; }
 .survey-card { overflow: hidden; }
+/* 树种列提示：参数「调查树种」空着 / 配置了但列不齐时才出现（不占常驻高度） */
+.slot-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 8px; padding: 0 2px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.slot-notice .link-button { padding: 0; border: 0; background: none; color: var(--green); font-size: 11px; font-weight: 600; text-decoration: underline; cursor: pointer; }
+.slot-notice .link-button:hover { color: var(--green-2); }
 .card-heading { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 17px 19px; }
 .card-heading.compact { align-items: flex-start; padding: 0 0 15px; }
 .card-heading p { font-size: 12px; }
@@ -234,6 +238,8 @@ input:focus, select:focus { border-color: var(--green-2); box-shadow: 0 0 0 3px 
 .admin-table td { vertical-align: top; }
 .admin-table td strong, .admin-table td small { display: block; }
 .admin-table td small { margin-top: 3px; color: var(--muted); font-size: 11px; }
+/* 「调查树种」漏填时后台列表要能一眼看见（否则调查页静默回退按组成拆分） */
+.param-warn { color: #b45309; font-weight: 600; }
 .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .button.small { min-height: 30px; padding: 5px 10px; font-size: 12px; font-weight: 600; }
 

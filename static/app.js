@@ -394,8 +394,8 @@ function renderDetail() {
   $('#subcompartmentMeta').textContent = [fields.section, fields.township, fields.village, `小班面积 ${fields.area ?? '—'} 亩`].filter(Boolean).join(' · ');
   renderPlotBar();
   $('#plotNumber').value = plot?.plot_no || '';
-  // 固定树种（参数「调查树种」）没有组成系数，只显示树种名，不显示「9云南松」这种技术写法
   renderSurveyTable();
+  renderSlotNotice();
   recalculateSurvey();
   renderPhotos();
   state.trackPoints = (plot?.track || []).slice();
@@ -497,6 +497,68 @@ function renderSurveyTable() {
   html += '</tr></tbody>';
   $('#surveyTable').innerHTML = html;
   $('#formulaNote').textContent = `单株材积 V = ROUND(a × D^b × H^c, 3)，径阶蓄积 = 单株材积 × 株数；每公顷换算系数 ${state.detail.schema.area_factor}，每亩 = 每公顷 ÷ 15。统计区采伐蓄积与两项强度按样地实测口径（采伐株数 × 单株材积、÷ 伐前同口径），表中「采伐蓄积」列仍按工作簿原公式；抚育后树种组成按径阶株数比例分摊后以蓄积凑十。`;
+}
+
+/**
+ * 树种列提示：参数「调查树种」空着就说明「按树种组成拆分」；配置了但当前列没覆盖全，
+ * 给一个一键对齐（不常驻，只在两种情况下出现，所以不占平时的高度）。
+ */
+function renderSlotNotice() {
+  const node = $('#slotNotice');
+  if (!node) return;
+  const detail = state.detail;
+  const fixed = ((detail.params || {}).调查树种 || []).filter(Boolean);
+  const current = (detail.slots || []).filter(Boolean);
+  if (!fixed.length) {
+    node.dataset.mode = 'empty';
+    node.innerHTML = '程序参数未填「调查树种」，当前按「树种组成」拆分显示列；填好后重新上传即可固定树种。';
+    node.classList.remove('hidden');
+    return;
+  }
+  const missing = fixed.filter((name) => !current.includes(name));
+  if (!missing.length) {
+    node.classList.add('hidden');
+    node.innerHTML = '';
+    return;
+  }
+  node.dataset.mode = 'gap';
+  node.innerHTML = `程序参数有 ${fixed.length} 个调查树种（${fixed.map(escapeHtml).join('、')}），当前 ${current.length} 列`
+    + '<button class="link-button" type="button" data-reset-slots="1">按参数重置树种列</button>';
+  node.classList.remove('hidden');
+}
+
+/** 某个树种在所有样地里是否已经填过数据（重置列时要把它们留在可见范围，C23）。 */
+function speciesHasData(name) {
+  return (state.detail?.plots || []).some((plot) => {
+    const rows = (plot.survey?.trees || {})[name] || {};
+    return Object.values(rows).some((value) => Number(value?.count) > 0
+      || (value?.height !== null && value?.height !== undefined && value?.height !== ''));
+  });
+}
+
+/** 按参数「调查树种」重置列：参数顺序在前，已填数据但不在参数里的树种追加在后（不隐藏已上报数据）。 */
+async function resetSlotsByParams() {
+  const detail = state.detail;
+  if (!detail) return;
+  const fixed = ((detail.params || {}).调查树种 || []).filter(Boolean);
+  if (!fixed.length) return;
+  const kept = (detail.slots || []).filter((name) => name && !fixed.includes(name) && speciesHasData(name));
+  const slots = [...fixed, ...kept];
+  while (slots.length < 3) slots.push(null);
+  const extra = kept.length ? `；已填数据的 ${kept.join('、')} 保留在后` : '';
+  if (!window.confirm(`按参数重排为 ${slots.length} 列（${fixed.join('、')}）${extra}？换下的列数据仍在库里，换回来还能看到。`)) return;
+  try {
+    const data = await api(`/api/subcompartments/${detail.id}/slots`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slots }),
+    });
+    applyDetail(data);
+    toast(`已按参数重置为 ${slots.filter(Boolean).length} 列`);
+  } catch (error) {
+    toast(`重置树种列失败：${error.message}`, true);
+    renderSurveyTable();
+  }
 }
 
 /** 换某一列的树种：只改显示槽位，数据按树种名各自保留（换回来还能找回）。 */
@@ -1372,6 +1434,10 @@ $('#plotNumber').addEventListener('keydown', (event) => {
 });
 $('#addPlot').addEventListener('click', addPlot);
 $('#deletePlot').addEventListener('click', deletePlot);
+// 树种列提示里的「按参数重置树种列」（提示区 innerHTML 会重写，所以用委托）
+$('#slotNotice').addEventListener('click', (event) => {
+  if (event.target.closest('[data-reset-slots]')) resetSlotsByParams();
+});
 $('#takePhoto').addEventListener('click', startPhoto);
 $('#photoInput').addEventListener('change', (event) => handlePhoto(event.target.files[0]));
 $('#toggleTrack').addEventListener('click', () => state.recording ? stopTracking(true) : startTracking());
