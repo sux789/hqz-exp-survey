@@ -43,10 +43,15 @@ function paramSummary(params) {
   const hide = params.不显示列?.length ? ` · 隐藏 ${params.不显示列.length} 列` : '';
   // 「调查树种」空着 = 调查页回退成按树种组成拆分，必须让人一眼看见（最容易漏填的一项）
   const fixed = (params.调查树种 || []).filter(Boolean);
+  const auto = (params.默认代用树种 || []).filter(Boolean);
   const species = fixed.length
     ? `调查树种 ${fixed.length} 个：${escapeHtml(fixed.join('、'))}`
     : '<span class="param-warn">调查树种未填 → 按树种组成拆分</span>';
-  return `<strong>${escapeHtml(features)}</strong><small>${params.压缩最长边}px / 质量 ${params.压缩质量}${escapeHtml(hide)}</small><small>${species}</small>`;
+  // 没写「树种公式代用」时系统默认借「其他阔叶」，借了谁必须在这里点出来，否则算错也没人知道
+  const borrow = auto.length
+    ? `<small class="param-warn">默认借「其他阔叶」：${escapeHtml(auto.join('、'))}</small>`
+    : '';
+  return `<strong>${escapeHtml(features)}</strong><small>${params.压缩最长边}px / 质量 ${params.压缩质量}${escapeHtml(hide)}</small><small>${species}</small>${borrow}`;
 }
 
 // ── 项目列表 ──────────────────────────────────────────────

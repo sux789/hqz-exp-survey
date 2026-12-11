@@ -15,7 +15,7 @@ from app import ASSET_VERSION, create_app, discard_on_error
 from calculations import (calculate_summary, composition_ten, haversine_distance,
                           order_species_by_after, round_half_up, unit_volume)
 from export_xlsx import build_project_workbook
-from param_parser import public_params
+from param_parser import ParamError, parse_program_params, public_params
 from workbook import WorkbookError, parse_workbook, survey_species
 
 
@@ -325,20 +325,61 @@ class WorkbookTests(unittest.TestCase):
                     params = parse_workbook(path)["params"]
                 self.assertEqual(params["调查树种"], ["云南松", "油杉", "其他阔叶", "栎类"])
 
-    def test_fixed_survey_species_rejects_unknown_and_duplicate(self):
-        """树种名对不上样地表就原样报错（C13），不猜近似名；重复当场拒收。"""
-        cases = [("云南松 桦木", "样地表现有树种"), ("云南松 云南松", "树种重复")]
-        for text, expected in cases:
-            with self.subTest(expected=expected):
-                with tempfile.TemporaryDirectory() as temp:
-                    path = Path(temp) / "坏树种参数.xlsx"
-                    path.write_bytes(workbook_with_params([
-                        ["调查树种", text, "树种", "", "", ""],
-                    ]))
-                    with self.assertRaises(WorkbookError) as ctx:
-                        parse_workbook(path)
-                self.assertIn(expected, str(ctx.exception))
-                self.assertIn("第2行", str(ctx.exception))
+    def test_fixed_survey_species_rejects_duplicate(self):
+        """同一个树种写两遍当场拒收（与「未知树种」分开：后者 v1.8.5 起默认借其他阔叶）。"""
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "重复树种参数.xlsx"
+            path.write_bytes(workbook_with_params([
+                ["调查树种", "云南松 云南松", "树种", "", "", ""],
+            ]))
+            with self.assertRaises(WorkbookError) as ctx:
+                parse_workbook(path)
+        self.assertIn("树种重复", str(ctx.exception))
+        self.assertIn("第2行", str(ctx.exception))
+
+    def test_unknown_survey_species_defaults_to_broadleaf(self):
+        """v1.8.5：调查树种写了样地表没有的树种、又没写「树种公式代用」→ 默认借其他阔叶。
+
+        现场理由：混交林里总有几棵不在省级材积表，漏填那一行就整份工作簿被拒收；
+        借了谁仍要留痕（borrowed_from + 默认代用树种），不是静默套用。
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "默认代用.xlsx"
+            path.write_bytes(workbook_with_params([
+                ["调查树种", "云南松 桦木 其他阔叶", "树种", "", "", ""],
+            ]))
+            parsed = parse_workbook(path)
+        self.assertEqual(parsed["params"]["调查树种"], ["云南松", "桦木", "其他阔叶"])
+        self.assertEqual(parsed["params"]["树种公式代用"], {"桦木": "其他阔叶"})
+        self.assertEqual(parsed["params"]["默认代用树种"], ["桦木"])
+        borrowed = parsed["schema"]["species"]["桦木"]
+        source = parsed["schema"]["species"]["其他阔叶"]
+        self.assertEqual(borrowed["borrowed_from"], "其他阔叶")
+        self.assertEqual((borrowed["a"], borrowed["b"], borrowed["c"]),
+                         (source["a"], source["b"], source["c"]))
+
+    def test_default_alias_keeps_explicit_choice(self):
+        """显式写了代用目标就按人写的来，默认值不覆盖（木荷=栎类 仍是栎类）。"""
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "显式代用.xlsx"
+            path.write_bytes(workbook_with_params([
+                ["调查树种", "木荷 其他阔叶", "树种", "", "", ""],
+                ["树种公式代用", "木荷=栎类", "代用", "", "", "木荷=栎类"],
+            ]))
+            parsed = parse_workbook(path)
+        self.assertEqual(parsed["params"]["树种公式代用"], {"木荷": "栎类"})
+        self.assertEqual(parsed["params"]["默认代用树种"], [])
+        self.assertEqual(parsed["schema"]["species"]["木荷"]["borrowed_from"], "栎类")
+
+    def test_default_alias_requires_broadleaf_in_sheet(self):
+        """样地表里连「其他阔叶」都没有 → 仍然拒收（没有任何可借的公式，放过去会算出空材积）。"""
+        wb = load_workbook(io.BytesIO(workbook_with_params([
+            ["调查树种", "木荷", "树种", "", "", ""],
+        ])))
+        with self.assertRaises(ParamError) as ctx:
+            parse_program_params(wb, ["小班号"], species_choices=["云南松"])
+        self.assertIn("其他阔叶", str(ctx.exception))
+        self.assertIn("第2行", str(ctx.exception))
 
     def test_species_alias_lets_unlisted_species_into_survey(self):
         """v1.8.2：木荷不在样地表（山茶科无省级材积式）→ 参数里写「木荷=其他阔叶」即可用。
@@ -353,6 +394,7 @@ class WorkbookTests(unittest.TestCase):
             ]))
             parsed = parse_workbook(path)
         self.assertEqual(parsed["params"]["树种公式代用"], {"木荷": "其他阔叶"})
+        self.assertEqual(parsed["params"]["默认代用树种"], [])   # 显式写的，不算默认
         self.assertEqual(parsed["params"]["调查树种"], ["云南松", "木荷", "其他阔叶"])
         borrowed = parsed["schema"]["species"]["木荷"]
         source = parsed["schema"]["species"]["其他阔叶"]

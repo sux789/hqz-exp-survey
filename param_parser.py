@@ -37,6 +37,12 @@ WATERMARKS = ("项目名称", "小班", "时间", "坐标")
 TEMPLATE_VARS = ("项目名称", "说明", "小班号", "样地号", "时间")
 TEXT_LIMITS = {"项目名称": 40, "说明": 80}
 
+# 样地表没有材积公式的树种、又没在「树种公式代用」里写明时，默认借这个树种的公式（v1.8.5）。
+# 现场痛点：混交林里总有几棵树不在省级材积表（木荷、桤木…），写参数表的人常漏这一行，
+# 整份工作簿就被拒收。默认借「其他阔叶」是林业上的常规兜底；借了谁仍由 schema.borrowed_from
+# 记着，导出表按它打印「木荷→其他阔叶」，不是静默套用（C13）。
+DEFAULT_ALIAS_TARGET = "其他阔叶"
+
 # key -> (类型, 可选值或取值区间, 默认值, 说明)
 KEYS = {
     "功能": ("列表", FEATURES, "拍照",
@@ -62,7 +68,8 @@ KEYS = {
                  "列序按作业后蓄积降序，无数据按树种组成/本顺序"),
     "树种公式代用": ("代用", None, "",
                      "样地表没有材积公式的树种借哪个树种的公式，写「木荷=其他阔叶」，"
-                     "多个用空格隔开；右边必须是样地表已有的树种"),
+                     "多个用空格隔开；右边必须是样地表已有的树种；"
+                     f"不写时默认借「{DEFAULT_ALIAS_TARGET}」"),
     "轨迹采样间隔": ("数值", (1, 60), 5,
                      "记录轨迹时取点间隔（秒），越大越省电"),
 }
@@ -213,12 +220,16 @@ def _list_items(key, value, row_no, headers):
     return items
 
 
-def _species_items(key, value, row_no, choices=None):
+def _species_items(key, value, row_no, choices=None, fallback=None):
     """「调查树种」取值：允许空格 / 顿号 / 逗号 / 分号 / 斜杠混用，重复与未知树种当场报错。
 
     为什么这里放宽分隔符而不沿用 _split：写这张表的是外业技术员，不是程序员。
     「云南松 油杉 其他阔叶 栎类」这种空格写法最自然，报「全角分隔符」只会让人放弃配置。
     但**不能放宽到自动纠错**：树种名与样地表对不上时按 C13 原样报错，绝不猜近似名。
+
+    例外（v1.8.5）：fallback 非空（样地表里有「其他阔叶」）时，对不上的树种**不报错**，
+    由调用方登记成「默认代用 = 其他阔叶」，借了谁仍然留痕；样地表连「其他阔叶」都没有时
+    才继续拒绝——那种情况没有任何可借的公式，放过去只会算出空材积。
     """
     text = _text(value)
     if not text:
@@ -233,13 +244,14 @@ def _species_items(key, value, row_no, choices=None):
         raise ParamError(
             f"程序参数第{row_no}行 key「{key}」：树种重复 {('、'.join(duplicated))}；每个树种只写一次"
         )
-    if choices is not None:
+    if choices is not None and fallback is None:
         unknown = [item for item in items if item not in choices]
         if unknown:
             raise ParamError(
                 f"程序参数第{row_no}行 key「{key}」：{('、'.join(unknown))} 在样地表里没有材积公式；"
                 f"样地表现有树种：{'、'.join(choices)}；"
-                f"确需使用请在「树种公式代用」里写成「{unknown[0]}=其他阔叶」"
+                f"样地表里也没有「{DEFAULT_ALIAS_TARGET}」可默认代用，"
+                f"确需使用请在「树种公式代用」里写成「{unknown[0]}=某树种」"
             )
     return items
 
@@ -354,8 +366,12 @@ def parse_program_params(wb, base_headers, species_choices=None):
     track_on = "轨迹" in values.get("功能", default_params()["功能"])
     # 「调查树种」的合法名集合 = 样地表树种 + 参数里声明的代用树种（v1.8.2）：
     # 现场把木荷写进调查树种时，它靠代用才成立，校验必须在前一遍算出来。
+    # v1.8.5：样地表里没有的树种不再拒收，默认借「其他阔叶」（样地表里没有它才拒收）。
+    fallback = None
     choices = None
     if species_choices is not None:
+        if DEFAULT_ALIAS_TARGET in species_choices:
+            fallback = DEFAULT_ALIAS_TARGET
         choices = list(species_choices) + list(values.get("树种公式代用") or {})
 
     for row_no, key, value in rows:
@@ -363,7 +379,7 @@ def parse_program_params(wb, base_headers, species_choices=None):
             continue
         kind, allowed, _default, _desc = KEYS[key]
         if kind == "树种":
-            values[key] = _species_items(key, value, row_no, choices)
+            values[key] = _species_items(key, value, row_no, choices, fallback)
             continue
         if kind == "列表":
             values[key] = _list_items(key, value, row_no, headers)
@@ -381,6 +397,16 @@ def parse_program_params(wb, base_headers, species_choices=None):
 
     params = default_params()
     params.update(values)
+    # 收尾（v1.8.5）：调查树种里样地表没有公式、又没写代用的，默认登记成 某树种=其他阔叶。
+    # 显式写了的（木荷=栎类）原样保留，默认不覆盖人工配置。
+    if fallback and species_choices is not None:
+        aliases = dict(values.get("树种公式代用") or {})
+        auto = [name for name in (params.get("调查树种") or [])
+                if name not in species_choices and name not in aliases]
+        for name in auto:
+            aliases[name] = fallback
+        params["树种公式代用"] = aliases
+        params["默认代用树种"] = auto
     params["source_sheet"] = ws.title
     return params
 
@@ -403,6 +429,8 @@ def default_params():
             params[key] = {} if not _text(default) else _species_aliases(key, default, 0)
         else:
             params[key] = default
+    # 默认代用树种（v1.8.5）：本次上传里自动借了「其他阔叶」的树种，供后台/导出留痕
+    params["默认代用树种"] = []
     params["source_sheet"] = DEFAULT_SOURCE
     return params
 
@@ -410,6 +438,7 @@ def default_params():
 def public_params(params):
     """给前端的稳定结构（不暴露 source_sheet 之类内部字段）。"""
     clean = {key: params[key] for key in KEYS}
+    clean["默认代用树种"] = list(params.get("默认代用树种") or [])
     clean["has_track"] = "轨迹" in clean["功能"]
     clean["has_photo"] = "拍照" in clean["功能"] or "视频" in clean["功能"]
     return clean
