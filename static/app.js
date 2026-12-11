@@ -395,7 +395,6 @@ function renderDetail() {
   renderPlotBar();
   $('#plotNumber').value = plot?.plot_no || '';
   // 固定树种（参数「调查树种」）没有组成系数，只显示树种名，不显示「9云南松」这种技术写法
-  $('#speciesChips').innerHTML = detail.species.map((item) => `<span class="species-chip">${item.coefficient == null ? '' : escapeHtml(String(item.coefficient))}${escapeHtml(item.name)}</span>`).join('');
   renderSurveyTable();
   recalculateSurvey();
   renderPhotos();

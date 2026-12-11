@@ -107,12 +107,9 @@ input:focus, select:focus { border-color: var(--green-2); box-shadow: 0 0 0 3px 
 .summary-strip .accent strong { color: var(--amber); font-size: 16px; line-height: 1.35; }
 .summary-strip .accent span { color: #8c6c43; }
 .survey-card { overflow: hidden; }
-.species-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; padding: 13px 16px 11px; }
 .card-heading { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 17px 19px; }
 .card-heading.compact { align-items: flex-start; padding: 0 0 15px; }
 .card-heading p { font-size: 12px; }
-.species-chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.species-chip { padding: 4px 8px; border-radius: 6px; color: var(--green); background: var(--green-soft); white-space: nowrap; font-size: 11px; font-weight: 600; }
 .survey-table-wrap { overflow: auto; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .survey-table { width: 100%; min-width: max-content; border-collapse: separate; border-spacing: 0; font-size: 12px; }
 .survey-table th, .survey-table td { min-width: 92px; height: 44px; padding: 5px 7px; border-right: 1px solid #e2e7e3; border-bottom: 1px solid #e2e7e3; text-align: center; }
@@ -191,9 +188,7 @@ input:focus, select:focus { border-color: var(--green-2); box-shadow: 0 0 0 3px 
   .summary-strip span, .summary-strip small { font-size: 10px; }
   .summary-strip strong { font-size: 17px; margin-top: 2px; }
   .summary-strip .accent strong { font-size: 16px; }
-  .species-bar { justify-content: flex-start; padding: 11px 12px 9px; }
   .card-heading { align-items: flex-start; flex-direction: column; padding: 14px; }
-  .species-chips { justify-content: flex-start; }
   .tools-grid { display: block; }
   .tool-card + .tool-card { margin-top: 14px; }
   .track-map { height: 270px; }
