@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import re
 import shutil
 import sqlite3
@@ -10,9 +11,9 @@ from pathlib import Path
 
 from openpyxl import load_workbook
 
-from app import ASSET_VERSION, create_app
-from calculations import (calculate_summary, composition_ten, order_species_by_after,
-                          round_half_up, unit_volume)
+from app import ASSET_VERSION, create_app, discard_on_error
+from calculations import (calculate_summary, composition_ten, haversine_distance,
+                          order_species_by_after, round_half_up, unit_volume)
 from export_xlsx import build_project_workbook
 from param_parser import public_params
 from workbook import WorkbookError, parse_workbook, survey_species
@@ -368,6 +369,18 @@ class WorkbookTests(unittest.TestCase):
                 parse_workbook(path)
         self.assertIn("轨迹采样间隔", str(ctx.exception))
         self.assertIn("超出范围", str(ctx.exception))
+
+    def test_haversine_is_safe_at_antipodal_points(self):
+        """v1.8：对跖点 1-value 可能被浮点推成负数，sqrt 抛 ValueError → 保存轨迹 500。
+
+        公式取值域本来就是 [0,1]，夹住后正常点位的距离不变，极端点位也不再炸。
+        """
+        points = [
+            {"lat": 0.0, "lng": 0.0, "timestamp": 0},
+            {"lat": 0.0, "lng": 180.0, "timestamp": 1},
+        ]
+        distance = haversine_distance(points)
+        self.assertAlmostEqual(distance, math.pi * 6371000, delta=1.0)
 
 
 class ApiTests(unittest.TestCase):
@@ -969,6 +982,78 @@ class ApiTests(unittest.TestCase):
         response = self.client.put(f"/api/subcompartments/{sub_id}/track", json={"points": []})
         self.assertEqual(response.status_code, 400)
         self.assertIn("关闭轨迹", response.get_json()["error"])
+
+    # ── 健壮性（v1.8）：坏库定位 / 并发写模式 / 孤儿文件 ──────────
+    def test_database_uses_wal_for_concurrent_writers(self):
+        """多人同时保存时读写不互斥；journal_mode 是库级持久属性，建库时就该生效。"""
+        db = sqlite3.connect(self.app.config["DATABASE"])
+        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        db.close()
+        self.assertEqual(str(mode).lower(), "wal")
+
+    def test_broken_survey_json_names_the_plot(self):
+        """库里 JSON 坏了要指出哪块样地，而不是 500 白屏（C05 同族）。"""
+        sub_id = self.first_sub()
+        detail = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        plot_id = detail["plots"][0]["id"]
+        db = sqlite3.connect(self.app.config["DATABASE"])
+        with db:
+            db.execute("UPDATE plots SET survey_json = '{坏' WHERE id = ?", (plot_id,))
+        db.close()
+
+        response = self.client.get(f"/api/subcompartments/{sub_id}")
+        self.assertEqual(response.status_code, 400)
+        message = response.get_json()["error"]
+        self.assertIn("已损坏", message)
+        self.assertIn(f"样地 id={plot_id}", message)
+
+    def test_broken_fields_json_names_the_subcompartment(self):
+        """小班基础数据坏了，列表页要报出是哪一条，不能整页 500。"""
+        sub_id = self.first_sub()
+        db = sqlite3.connect(self.app.config["DATABASE"])
+        with db:
+            db.execute("UPDATE subcompartments SET fields_json = '{坏' WHERE id = ?", (sub_id,))
+        db.close()
+
+        response = self.client.get(f"/api/projects/{self.project['id']}")
+        self.assertEqual(response.status_code, 400)
+        message = response.get_json()["error"]
+        self.assertIn("已损坏", message)
+        self.assertIn(f"小班 id={sub_id}", message)
+
+
+class OrphanFileTests(unittest.TestCase):
+    """v1.8：照片/源文件先落盘再写库，写库失败不能留下没有记录的孤儿文件。"""
+
+    def test_file_is_removed_when_action_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "photo.jpg"
+            path.write_bytes(b"\xff\xd8\xfforphan")
+
+            def boom():
+                raise RuntimeError("db locked")
+
+            with self.assertRaises(RuntimeError):
+                discard_on_error(path, boom)
+            self.assertFalse(path.exists(), "写库失败后孤儿文件必须被删掉")
+
+    def test_file_is_kept_on_success(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "photo.jpg"
+            path.write_bytes(b"\xff\xd8\xffkeep")
+            self.assertEqual(discard_on_error(path, lambda: "ok"), "ok")
+            self.assertTrue(path.exists(), "正常路径不能误删文件")
+
+    def test_missing_file_is_not_an_error(self):
+        """清理本身就失败（文件已不存在）时，不能掩盖原始异常。"""
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "gone.jpg"
+
+            def boom():
+                raise ValueError("原始错误")
+
+            with self.assertRaises(ValueError):
+                discard_on_error(path, boom)
 
 
 class GatewayMountTests(unittest.TestCase):

@@ -128,6 +128,22 @@ def parse_blob(filename, blob):
             pass
 
 
+def discard_on_error(path, action):
+    """执行 action；抛异常时删掉 path，再原样抛出（v1.8）。
+
+    照片/源文件都是「先落盘、再写库」。写库失败时库里没有指向它的记录，
+    删样地也清不到，文件就成了永远占空间的孤儿。所有这类写入共用这一条清理路径，
+    避免三处各写一遍 try/except 后有一处漏掉。
+    """
+    try:
+        return action()
+    except Exception:
+        # 刻意宽捕获并原样抛出：任何失败（sqlite3.Error / OSError / 未来新增类型）都必须
+        # 先删文件再抛，只挑已知异常会让新型失败重新留下孤儿文件。评审单对此行的提示已回应。
+        Path(path).unlink(missing_ok=True)
+        raise
+
+
 class _EmptyPathFix:
     """网关剥前缀后 PATH_INFO 可能为空串（GET /exp-survey），werkzeug 会 308 补斜杠，
     Location 用 environ 的明文 scheme 拼成 http://… → Android WebView ERR_CLEARTEXT_NOT_PERMITTED。
@@ -185,9 +201,14 @@ def create_app(prefix="", test_config=None):
 
     def get_db():
         if "db" not in g:
-            g.db = sqlite3.connect(app.config["DATABASE"])
+            # 并发写加固（v1.8）：多人同时保存调查/照片/轨迹时，SQLite 写锁会互斥。
+            # 原来用默认 5 秒等待，现场高峰会直接抛 "database is locked" → 500，
+            # 看起来像「没存上」。这里放宽到 15 秒并在连接上设 busy_timeout，
+            # 让后到的请求排队等锁，而不是立刻失败。
+            g.db = sqlite3.connect(app.config["DATABASE"], timeout=15.0)
             g.db.row_factory = sqlite3.Row
             g.db.execute("PRAGMA foreign_keys = ON")
+            g.db.execute("PRAGMA busy_timeout = 15000")
         return g.db
 
     @app.teardown_appcontext
@@ -204,6 +225,16 @@ def create_app(prefix="", test_config=None):
             if column not in columns:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
         db.commit()
+        # v1.8 并发写加固：WAL 下读不阻塞写，配合 busy_timeout 才能撑住多人同时保存。
+        # journal_mode 是库级持久属性，设一次后一直生效；失败（只读盘/网络盘）只告警，
+        # 不能因为这一步让应用起不来。注意 WAL 会产生 survey.sqlite3-wal/-shm，
+        # 备份必须用 sqlite3 .backup（会合并 WAL），直接 cp 主文件会漏掉未落盘数据。
+        try:
+            mode = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            if str(mode).lower() != "wal":
+                app.logger.warning("SQLite journal_mode 仍为 %s（可能磁盘不支持 WAL）", mode)
+        except sqlite3.DatabaseError as exc:
+            app.logger.warning("启用 WAL 失败，继续用默认日志模式：%s", exc)
 
     def ensure_plots(db):
         """v1.4 迁移：每个小班至少有一个样地。
@@ -243,10 +274,32 @@ def create_app(prefix="", test_config=None):
         ensure_plots(get_db())
 
     # ── 序列化 ────────────────────────────────────────────────
+    def load_json(text, label, default=None):
+        """库内 JSON 容错解析（v1.8）。
+
+        坏 JSON 在库里是可能出现的（写入中断、手工改库、磁盘错误）。原来直接
+        json.loads 会让 ValueError 逃到用户面前变成 500 白屏，且看不出是哪条记录。
+        这里统一转成带定位的 WorkbookError，符合「坏数据入口炸掉带行号」。
+        default 传 None 表示「这条不允许为空」，空值也按损坏处理。
+        """
+        if text is None or not str(text).strip():
+            if default is None:
+                raise WorkbookError(f"{label}为空，记录不完整")
+            return default
+        try:
+            return json.loads(text)
+        except (TypeError, ValueError) as exc:
+            raise WorkbookError(
+                f"{label}已损坏（JSON 无法解析），请用 instance/backups 里的备份恢复该记录"
+            ) from exc
+
     def params_of(row):
         try:
             stored = json.loads(row["params_json"] or "{}")
         except (TypeError, ValueError):
+            # 参数坏了只影响功能开关/模板名，回退默认参数比整页 500 合理；
+            # 但必须留痕，否则「配置坏了」会静默表现成「功能突然没了」。
+            app.logger.warning("项目 %s 的程序参数损坏，已回退默认参数", row["id"])
             stored = {}
         return public_params({**default_params(), **stored})
 
@@ -291,12 +344,14 @@ def create_app(prefix="", test_config=None):
         ).fetchall()
 
     def plot_json(row, schema=None, visible=None, keep=None, area=None):
-        stored = json.loads(row["survey_json"] or "{}")
+        stored = load_json(row["survey_json"],
+                           f"样地 id={row['id']}（{row['plot_no']} 号）的调查数据", {})
         # 读时投影：参数「调查树种」换列后老样地缺新树种的键，前端按新列取数会崩（v1.6.1）
         # keep 与 visible 分开（v1.7）：visible=槽位树种（统计/显示口径），
         # keep=全部候选树种（把挤下槽位的历史数据也带给前端，保存时才不会丢）
         survey = survey_view(stored, schema, keep or visible or []) if schema is not None else stored
-        track = json.loads(row["track_json"] or "[]")
+        track = load_json(row["track_json"],
+                          f"样地 id={row['id']}（{row['plot_no']} 号）的轨迹", [])
         photos = get_db().execute(
             "SELECT * FROM photos WHERE plot_id = ? ORDER BY id DESC", (row["id"],)
         ).fetchall()
@@ -316,11 +371,12 @@ def create_app(prefix="", test_config=None):
         return payload
 
     def sub_summary(row, plots=()):
+        label = f"小班 id={row['id']}（源表第 {row['source_row']} 行）"
         return {
             "id": row["id"],
             "source_row": row["source_row"],
-            "fields": json.loads(row["fields_json"]),
-            "species": json.loads(row["species_json"]),
+            "fields": load_json(row["fields_json"], f"{label}的基础数据"),
+            "species": load_json(row["species_json"], f"{label}的树种组成"),
             "has_survey": any(plot["has_survey"] for plot in plots),
             "plots": [{
                 "id": plot["id"], "plot_no": plot["plot_no"], "has_survey": plot["has_survey"],
@@ -350,15 +406,20 @@ def create_app(prefix="", test_config=None):
         return names
 
     def sub_detail(row):
-        schema = json.loads(row["schema_json"])
-        all_species = survey_species(json.loads(row["species_json"]), params_of(row))
+        label = f"小班 id={row['id']}（源表第 {row['source_row']} 行）"
+        schema = load_json(row["schema_json"], f"{label}的项目结构")
+        all_species = survey_species(load_json(row["species_json"], f"{label}的树种组成"),
+                                     params_of(row))
         plot_rows = plots_of(row["id"])
         stored_names = set()
         for plot in plot_rows:
-            stored_names.update((json.loads(plot["survey_json"] or "{}").get("trees") or {}).keys())
+            stored_names.update((load_json(
+                plot["survey_json"],
+                f"样地 id={plot['id']}（{plot['plot_no']} 号）的调查数据", {}
+            ).get("trees") or {}).keys())
         candidates = slot_candidates(all_species, schema, stored_names)
         # 先用全集投影一次，才能算出「作业后蓄积」来决定默认槽位顺序
-        area = json.loads(row["fields_json"]).get("area")
+        area = load_json(row["fields_json"], f"{label}的基础数据").get("area")
         plots = [plot_json(plot, schema, candidates, candidates, area) for plot in plot_rows]
         after_volumes = {}
         for plot in plots:
@@ -366,12 +427,13 @@ def create_app(prefix="", test_config=None):
                 after_volumes[name] = after_volumes.get(name, 0.0) + float(item.get("volume") or 0.0)
         # 默认槽位顺序：先按本小班「树种组成」/作业后蓄积排（这才是这块林子实际有的树种），
         # 组成里没有、但参数里多出来的候选，按参数顺序补在后面（v1.7）
-        record_species = json.loads(row["species_json"])
+        record_species = load_json(row["species_json"], f"{label}的树种组成")
         default_order = [item["name"]
                          for item in order_species_by_after(record_species, after_volumes)]
         chosen = set(default_order)
         default_order += [name for name in candidates if name not in chosen]
-        stored = json.loads(row["slots_json"] or "[]") if "slots_json" in row.keys() else []
+        stored = (load_json(row["slots_json"], f"{label}的树种槽位", [])
+                  if "slots_json" in row.keys() else [])
         # 已填过数据的树种必须留在槽位里：v1.6 时代有样地填了 4 个树种，硬砍成 3 列会让
         # 第 4 个树种的株数/蓄积从汇总里消失（已上报数据变小）——v1.7.1
         filled = set()
@@ -400,8 +462,8 @@ def create_app(prefix="", test_config=None):
             "project_id": row["project_id"],
             "project_filename": row["project_filename"],
             "source_row": row["source_row"],
-            "data": json.loads(row["data_json"]),
-            "fields": json.loads(row["fields_json"]),
+            "data": load_json(row["data_json"], f"{label}的原始行数据"),
+            "fields": load_json(row["fields_json"], f"{label}的基础数据"),
             "species": species,
             # v1.7 固定 3 个树种槽位（含 null 空槽）+ 下拉候选（= 参数「调查树种」全集）
             "slots": slots,
@@ -504,7 +566,9 @@ def create_app(prefix="", test_config=None):
             grouped.setdefault(plot["subcompartment_id"], []).append({
                 "id": plot["id"],
                 "plot_no": plot["plot_no"],
-                "has_survey": survey_filled(json.loads(plot["survey_json"] or "{}")),
+                "has_survey": survey_filled(load_json(
+                    plot["survey_json"],
+                    f"样地 id={plot['id']}（{plot['plot_no']} 号）的调查数据", {})),
             })
         result = project_json(project)
         result["subcompartments"] = [sub_summary(row, grouped.get(row["id"], [])) for row in rows]
@@ -535,25 +599,31 @@ def create_app(prefix="", test_config=None):
             by_sub.setdefault(plot["subcompartment_id"], []).append(plot)
         sheets = []
         project_params = params_of(project)
+        project_label = f"项目「{project['filename']}」"
         for row in rows:
-            fields = json.loads(row["fields_json"])
-            species = survey_species(json.loads(row["species_json"]), project_params)
-            stored = json.loads(row["slots_json"] or "[]") if "slots_json" in row.keys() else []
+            label = f"小班 id={row['id']}（源表第 {row['source_row']} 行）"
+            fields = load_json(row["fields_json"], f"{label}的基础数据")
+            species = survey_species(load_json(row["species_json"], f"{label}的树种组成"),
+                                     project_params)
+            stored = (load_json(row["slots_json"], f"{label}的树种槽位", [])
+                      if "slots_json" in row.keys() else [])
             if isinstance(stored, list) and len(stored) == SLOT_COUNT:
                 by_name = {item["name"]: item for item in species}
                 species = [by_name[name] for name in stored if name in by_name]
             for plot in by_sub.get(row["id"], []):
+                plot_label = f"样地 id={plot['id']}（{plot['plot_no']} 号）"
                 sheets.append({
                     "source_row": row["source_row"],
                     "fields": fields,
                     "species": species,
                     "plot_no": plot["plot_no"],
-                    "survey": json.loads(plot["survey_json"] or "{}"),
-                    "track": json.loads(plot["track_json"] or "[]"),
+                    "survey": load_json(plot["survey_json"], f"{plot_label}的调查数据", {}),
+                    "track": load_json(plot["track_json"], f"{plot_label}的轨迹", []),
                     "photo_count": counts.get(plot["id"], 0),
                 })
         buffer, sheet_count = build_project_workbook(
-            project["filename"], json.loads(project["schema_json"]), sheets)
+            project["filename"],
+            load_json(project["schema_json"], f"{project_label}的结构"), sheets)
         stem = Path(project["filename"]).stem or "样地"
         name = f"{stem}_样地明细_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
         app.logger.info("导出项目 %s：%s 张 sheet", project_id, sheet_count)
@@ -621,23 +691,29 @@ def create_app(prefix="", test_config=None):
         return str(candidate)
 
     def plot_payload(row, plot_row):
-        schema = json.loads(row["schema_json"])
+        label = f"小班 id={row['id']}（源表第 {row['source_row']} 行）"
+        schema = load_json(row["schema_json"], f"{label}的项目结构")
         all_names = [item["name"]
-                     for item in survey_species(json.loads(row["species_json"]), params_of(row))]
-        stored = json.loads(row["slots_json"] or "[]") if "slots_json" in row.keys() else []
+                     for item in survey_species(
+                         load_json(row["species_json"], f"{label}的树种组成"), params_of(row))]
+        stored = (load_json(row["slots_json"], f"{label}的树种槽位", [])
+                  if "slots_json" in row.keys() else [])
         visible = ([name for name in stored if name]
                    if isinstance(stored, list) and len(stored) == SLOT_COUNT else all_names)
-        return plot_json(plot_row, schema, visible, all_names, json.loads(row["fields_json"]).get("area"))
+        area = load_json(row["fields_json"], f"{label}的基础数据").get("area")
+        return plot_json(plot_row, schema, visible, all_names, area)
 
     def clean_survey(payload, row):
         if not isinstance(payload, dict):
             raise WorkbookError("调查数据格式不正确")
-        schema = json.loads(row["schema_json"])
+        label = f"小班 id={row['id']}（源表第 {row['source_row']} 行）"
+        schema = load_json(row["schema_json"], f"{label}的项目结构")
         # 白名单 = 样地表全部树种（有材积公式即可存），不只参数里的几种：
         # 参数换过之后老数据里的树种也要能原样回写，不能因为「不在当前候选」就被裁掉
         all_names = list(schema["species"])
         # 槽位树种 = 统计/导出/显示口径；换下槽位的树种数据仍保留在库里，只是不算进汇总（C21/C23）
-        stored = json.loads(row["slots_json"] or "[]") if "slots_json" in row.keys() else []
+        stored = (load_json(row["slots_json"], f"{label}的树种槽位", [])
+                  if "slots_json" in row.keys() else [])
         visible = ([name for name in stored if name]
                    if isinstance(stored, list) and len(stored) == SLOT_COUNT else all_names)
         raw_trees = payload.get("trees", {})
@@ -669,7 +745,8 @@ def create_app(prefix="", test_config=None):
             raise WorkbookError("采伐株数包含固定范围外的胸径项")
         cut = {dbh: numeric(raw_cut.get(dbh), f"采伐 {dbh}cm 株数", integer=True) for dbh in diameters}
         survey = {"trees": trees, "cut": cut}
-        return survey, calculate_summary(survey, schema, visible, json.loads(row["fields_json"]).get("area"))
+        area = load_json(row["fields_json"], f"{label}的基础数据").get("area")
+        return survey, calculate_summary(survey, schema, visible, area)
 
     def store_plot_survey(sub_id, plot_id):
         row = get_subcompartment(sub_id)
@@ -700,15 +777,21 @@ def create_app(prefix="", test_config=None):
         except ValueError as exc:
             raise WorkbookError("原始照片大小不正确") from exc
         filename = f"{uuid.uuid4().hex}.jpg"
-        (Path(app.config["PHOTO_DIR"]) / filename).write_bytes(content)
+        path = Path(app.config["PHOTO_DIR"]) / filename
+        path.write_bytes(content)
         created_at = datetime.now(timezone.utc).isoformat()
         db = get_db()
-        with db:
-            cursor = db.execute(
-                "INSERT INTO photos (subcompartment_id, plot_id, filename, original_size,"
-                " compressed_size, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (sub_id, plot_id, filename, original_size, len(content), created_at),
-            )
+
+        def insert_photo():
+            with db:
+                return db.execute(
+                    "INSERT INTO photos (subcompartment_id, plot_id, filename, original_size,"
+                    " compressed_size, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (sub_id, plot_id, filename, original_size, len(content), created_at),
+                )
+
+        # 写库失败要撤掉刚落盘的文件：库里没这条记录，删样地时也清不到它（v1.8）
+        cursor = discard_on_error(path, insert_photo)
         return jsonify({"photo": {
             "id": cursor.lastrowid,
             "url": f"photos/{cursor.lastrowid}",
@@ -758,7 +841,8 @@ def create_app(prefix="", test_config=None):
     def plot_gpx(sub_id, plot_id):
         row = get_subcompartment(sub_id)
         plot = get_plot(sub_id, plot_id)
-        points = json.loads(plot["track_json"] or "[]")
+        points = load_json(plot["track_json"],
+                           f"样地 id={plot['id']}（{plot['plot_no']} 号）的轨迹", [])
         if not points:
             raise WorkbookError("暂无轨迹可导出")
         gpx = Element("gpx", {
@@ -766,7 +850,10 @@ def create_app(prefix="", test_config=None):
             "xmlns": "http://www.topografix.com/GPX/1/1",
         })
         trk = SubElement(gpx, "trk")
-        number = json.loads(row["fields_json"]).get("number", str(sub_id))
+        number = load_json(
+            row["fields_json"],
+            f"小班 id={row['id']}（源表第 {row['source_row']} 行）的基础数据"
+        ).get("number", str(sub_id))
         SubElement(trk, "name").text = f"轨迹_{number}-{plot['plot_no']}"
         segment = SubElement(trk, "trkseg")
         for point in points:
@@ -838,11 +925,17 @@ def create_app(prefix="", test_config=None):
         row = get_subcompartment(sub_id)
         payload = request.get_json(silent=True) or {}
         raw = payload.get("slots")
-        all_species = survey_species(json.loads(row["species_json"]), params_of(row))
+        label = f"小班 id={row['id']}（源表第 {row['source_row']} 行）"
+        all_species = survey_species(load_json(row["species_json"], f"{label}的树种组成"),
+                                     params_of(row))
         stored_names = set()
         for plot in plots_of(sub_id):
-            stored_names.update((json.loads(plot["survey_json"] or "{}").get("trees") or {}).keys())
-        candidates = slot_candidates(all_species, json.loads(row["schema_json"]), stored_names)
+            stored_names.update((load_json(
+                plot["survey_json"],
+                f"样地 id={plot['id']}（{plot['plot_no']} 号）的调查数据", {}
+            ).get("trees") or {}).keys())
+        candidates = slot_candidates(
+            all_species, load_json(row["schema_json"], f"{label}的项目结构"), stored_names)
         if not isinstance(raw, list) or len(raw) < SLOT_COUNT:
             raise WorkbookError(f"槽位至少 {SLOT_COUNT} 项")
         # 槽位数上限 = max(3, 候选数)：候选只有 2 个时也允许 3 项（含空槽）
@@ -981,9 +1074,12 @@ def create_app(prefix="", test_config=None):
     def admin_upload():
         filename, blob = parse_upload(request.files.get("file"))
         parsed = parse_blob(filename, blob)
-        stored_name, _path = store_blob(filename, blob)
+        stored_name, stored_path = store_blob(filename, blob)
         user = auth.current_user()
-        project_id = insert_project(filename, stored_name, parsed, user["username"])
+        # 入库失败就删掉刚落盘的源文件，否则 uploads/ 会积下没有项目引用的 xlsx（v1.8）
+        project_id = discard_on_error(
+            stored_path,
+            lambda: insert_project(filename, stored_name, parsed, user["username"]))
         row = get_db().execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
         return jsonify(ok=True, project=project_json(row)), 201
 
@@ -1010,7 +1106,9 @@ def create_app(prefix="", test_config=None):
             "SELECT * FROM subcompartments WHERE project_id=? ORDER BY source_row", (project["id"],)
         ).fetchall()
         old_numbers = {
-            str(json.loads(row["fields_json"]).get("number") or "").strip()
+            str(load_json(row["fields_json"],
+                          f"小班 id={row['id']}（源表第 {row['source_row']} 行）的基础数据"
+                          ).get("number") or "").strip()
             for row in old_rows
         }
         new_set = set(numbers)
@@ -1033,7 +1131,9 @@ def create_app(prefix="", test_config=None):
             "SELECT * FROM subcompartments WHERE project_id=? ORDER BY source_row", (project["id"],)
         ).fetchall()
         old_numbers = {
-            str(json.loads(row["fields_json"]).get("number") or "").strip(): row
+            str(load_json(row["fields_json"],
+                          f"小班 id={row['id']}（源表第 {row['source_row']} 行）的基础数据"
+                          ).get("number") or "").strip(): row
             for row in old_rows
         }
         next_row = max([row["source_row"] for row in old_rows], default=0)
@@ -1101,12 +1201,19 @@ def create_app(prefix="", test_config=None):
         if confirm != project["filename"]:
             return jsonify(error="确认名称不一致：请照原样输入当前项目文件名"), 400
 
-        stored_name, _path = store_blob(filename, blob)
+        stored_name, stored_path = store_blob(filename, blob)
         old_rows = db.execute(
             "SELECT * FROM subcompartments WHERE project_id=?", (project_id,)
         ).fetchall()
-        backup = backup_project(project, old_rows)
-        apply_merge(project, parsed, filename, stored_name)
+
+        def merge():
+            name = backup_project(project, old_rows)
+            apply_merge(project, parsed, filename, stored_name)
+            return name
+
+        # 覆盖失败：删掉本次落盘的新文件；库里仍指向旧 stored_path，旧文件不能动。
+        # 备份快照保留（只读 json，正是人工核对的依据）（v1.8）
+        backup = discard_on_error(stored_path, merge)
 
         old_path = Path(app.config["UPLOAD_DIR"]) / (project["stored_path"] or "")
         if old_path.is_file() and old_path.name != stored_name:

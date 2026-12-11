@@ -279,5 +279,8 @@ def haversine_distance(points):
         lat2, lon2 = math.radians(current["lat"]), math.radians(current["lng"])
         dlat, dlon = lat2 - lat1, lon2 - lon1
         value = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+        # 对跖点附近浮点会算出 1+1e-16，sqrt(负数) 直接 ValueError（保存轨迹 500）。
+        # 公式本身取值域是 [0,1]，这里夹到域内，不改变正常点位的距离。
+        value = min(1.0, max(0.0, value))
         distance += 6371000 * 2 * math.atan2(math.sqrt(value), math.sqrt(1 - value))
     return distance
