@@ -647,8 +647,6 @@ function recalculateSurvey() {
   $('#summarySmallClassCut').textContent = smallClassCut == null ? '—' : smallClassCut;
   $('#summaryCountIntensity').textContent = (plotCount ? cutCount / plotCount * 100 : 0).toFixed(2);
   $('#summaryVolumeIntensity').textContent = (allVolume ? plotCutVolume / allVolume * 100 : 0).toFixed(2);
-  $('#summaryCutCount').textContent = cutCount;
-  $('#summaryCutVolume').textContent = round3(plotCutVolume).toFixed(3);
   $('#summaryComposition').textContent = compositionTen(afterVolumes) || '—';
 }
 

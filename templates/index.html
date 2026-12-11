@@ -86,18 +86,11 @@
         <div><span>小班采伐株数</span><strong id="summarySmallClassCut">—</strong><small>株</small></div>
         <div><span>株数强度</span><strong id="summaryCountIntensity">0.00</strong><small>%</small></div>
         <div><span>蓄积强度</span><strong id="summaryVolumeIntensity">0.00</strong><small>%</small></div>
-        <div class="accent"><span>采伐株数 / 蓄积</span><strong><span id="summaryCutCount">0</span> / <span id="summaryCutVolume">0.000</span></strong><small>株 / m³</small></div>
-      </div>
-      <div class="summary-composition">
-        <span>抚育后树种组成</span><strong id="summaryComposition">—</strong><small>按蓄积凑十</small>
-        <span class="summary-hint">株数强度 = 采伐株数 ÷ 样地总株数；蓄积强度 = 采伐蓄积 ÷ 样地蓄积；小班采伐株数 = 样地采伐株数 × 小班面积</span>
+        <div class="accent"><span>树种组成</span><strong id="summaryComposition">—</strong></div>
       </div>
 
       <section class="survey-card">
-        <div class="card-heading">
-          <div><h2>树种组成调查</h2><p>胸径为固定径阶；树高输入米，株数为整数。列头下拉可换树种，数据按树种各自保留。修改后自动计算并保存。</p></div>
-          <div id="speciesChips" class="species-chips"></div>
-        </div>
+        <div class="species-bar"><div id="speciesChips" class="species-chips"></div></div>
         <div class="survey-table-wrap">
           <table id="surveyTable" class="survey-table"></table>
         </div>
