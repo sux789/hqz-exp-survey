@@ -340,6 +340,87 @@ class WorkbookTests(unittest.TestCase):
                 self.assertIn(expected, str(ctx.exception))
                 self.assertIn("第2行", str(ctx.exception))
 
+    def test_species_alias_lets_unlisted_species_into_survey(self):
+        """v1.8.2：木荷不在样地表（山茶科无省级材积式）→ 参数里写「木荷=其他阔叶」即可用。
+
+        名字保留（报告要看到木荷），a/b/c 借其他阔叶，schema 里留 borrowed_from 供导出留痕。
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "代用.xlsx"
+            path.write_bytes(workbook_with_params([
+                ["调查树种", "云南松 木荷 其他阔叶", "树种", "", "", ""],
+                ["树种公式代用", "木荷=其他阔叶", "代用", "", "", "木荷=其他阔叶"],
+            ]))
+            parsed = parse_workbook(path)
+        self.assertEqual(parsed["params"]["树种公式代用"], {"木荷": "其他阔叶"})
+        self.assertEqual(parsed["params"]["调查树种"], ["云南松", "木荷", "其他阔叶"])
+        borrowed = parsed["schema"]["species"]["木荷"]
+        source = parsed["schema"]["species"]["其他阔叶"]
+        self.assertEqual(borrowed["borrowed_from"], "其他阔叶")
+        self.assertEqual((borrowed["a"], borrowed["b"], borrowed["c"]),
+                         (source["a"], source["b"], source["c"]))
+        # 调查页固定树种里能出现木荷（survey_species 直接用参数，不再受 schema 限制）
+        fixed = survey_species(parsed["records"][0]["species"], parsed["params"])
+        self.assertIn("木荷", [item["name"] for item in fixed])
+
+    def test_species_alias_shares_formula_with_target(self):
+        """同径阶同株数，木荷蓄积必须与其他阔叶完全一致——代用就是同一套 a/b/c。"""
+        survey = {"trees": {"木荷": {"12": {"height": 10, "count": 2}},
+                            "其他阔叶": {"12": {"height": 10, "count": 2}}},
+                  "cut": {}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "代用口径.xlsx"
+            path.write_bytes(workbook_with_params([
+                ["树种公式代用", "木荷=其他阔叶", "代用", "", "", ""],
+            ]))
+            schema = parse_workbook(path)["schema"]
+        summary = calculate_summary(survey, schema, ["木荷", "其他阔叶"])
+        self.assertEqual(summary["species"]["木荷"]["volume"],
+                         summary["species"]["其他阔叶"]["volume"])
+
+    def test_species_alias_rejects_bad_config(self):
+        """代用写错要当场拒收：目标不存在、左值本来有公式、自己代用自己、缺 =。"""
+        cases = [
+            ("木荷=华山松", "代用目标"),
+            ("云南松=其他阔叶", "已有材积公式"),
+            ("木荷=木荷", "不能用自己代用"),
+            ("木荷其他阔叶", "不是「树种=公式树种」"),
+            ("木荷=其他阔叶 木荷=栎类", "树种重复"),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                with tempfile.TemporaryDirectory() as temp:
+                    path = Path(temp) / "坏代用.xlsx"
+                    path.write_bytes(workbook_with_params([
+                        ["树种公式代用", text, "代用", "", "", ""],
+                    ]))
+                    with self.assertRaises(WorkbookError) as ctx:
+                        parse_workbook(path)
+                self.assertIn(expected, str(ctx.exception))
+                self.assertIn("第2行", str(ctx.exception))
+
+    def test_species_alias_is_printed_in_export(self):
+        """导出表必须写明借了谁的公式，否则审核查不到木荷的省级材积式。"""
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "代用导出.xlsx"
+            path.write_bytes(workbook_with_params([
+                ["树种公式代用", "木荷=其他阔叶", "代用", "", "", ""],
+            ]))
+            parsed = parse_workbook(path)
+        sub = {
+            "fields": parsed["records"][0]["fields"],
+            "species": [{"name": "木荷"}, {"name": "其他阔叶"}],
+            "plot_no": "1",
+            "survey": {"trees": {"木荷": {"12": {"height": 10, "count": 2}}}, "cut": {}},
+            "track": [], "photo_count": 0, "source_row": 3,
+        }
+        buffer, _ = build_project_workbook("代用.xlsx", parsed["schema"], [sub])
+        sheet = load_workbook(io.BytesIO(buffer.getvalue())).worksheets[0]
+        rows = [[cell.value for cell in row] for row in sheet.iter_rows(max_col=3)]
+        notes = [row for row in rows if row[0] == "材积公式代用"]
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0][1], "木荷→其他阔叶")
+
     def test_track_interval_is_ignored_while_track_is_off(self):
         """不开轨迹时「轨迹采样间隔」不生效：填 0 不能拖垮整份工作簿。
 

@@ -181,6 +181,12 @@ def _sheet_for(wb, sub, schema, filename, used):
 
     # 汇总
     row = _write_header(ws, row, ["汇总项", "数值", "单位"])
+    # 材积公式代用：木荷这类没有自己 a/b/c 的树种，借的是哪个树种的公式必须写在纸上，
+    # 否则审核看到「木荷」却查不到省级材积式，会怀疑整份蓄积是拍的（C13/v1.8.2）
+    borrowed = sorted({f"{item['name']}→{params['borrowed_from']}"
+                       for item in species
+                       for params in [schema["species"].get(item["name"]) or {}]
+                       if params.get("borrowed_from")})
     summary_rows = [
         ("样地株数", summary["plot_count"], "株"),
         ("样地蓄积", summary["total_volume"], "m³"),
@@ -198,6 +204,10 @@ def _sheet_for(wb, sub, schema, filename, used):
         # 工作簿样地表按径阶株数拟合的简化公式，样地只采几株时会明显偏低，仅作对照
         ("采伐蓄积（工作簿公式）", summary["cut_volume"], "m³"),
         ("抚育后树种组成", summary["composition_after"] or "", "按蓄积凑十"),
+    ]
+    if borrowed:
+        summary_rows.append(("材积公式代用", "、".join(borrowed), "借代用树种公式"))
+    summary_rows += [
         ("照片", sub.get("photo_count", 0), "张"),
         ("轨迹点", len(sub.get("track") or []), "个"),
     ]

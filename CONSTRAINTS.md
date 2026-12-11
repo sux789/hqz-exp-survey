@@ -17,7 +17,7 @@
 | C10 | **钩子分层与时限**：`pre-commit` ≤ 2 秒，只跑静态门 + staged 增量密钥 + 生成物拦截；耗时门（双跑 / `tests/run_all.sh`）只能进 `pre-push` 或 CI。任何让 `pre-commit` 明显变慢的改动视为回归——闸门一慢，人就开始 `--no-verify`，防线等于没有 | 模板 v3.0 | 反转 v2.6「pre-commit 直接 exec run.sh」 |
 | C11 | **派生视图禁手改**：`doc/brief.md`、`doc/review.md`、`doc/health/*`、`doc/align.html` 全部由命令生成、不入 git；与生成结果不一致时以**重新生成**为准。手改即第二份真相（同 C02） | 模板 v3.0 | — |
 | C12 | 第一个 sheet 永远作为调查基础数据；表头按文本与合并区域定位，树种组成按“系数+名称”解析。禁止按本项目列号硬编码，坏行必须带 Excel 行号报错 | 应用 v1.0 | — |
-| C13 | 材积公式以每个上传工作簿的样地表为直接依据：提取固定胸径、a/b/c、取整位数、采伐公式和每公顷系数；未知树种不得静默套用其他树种参数 | 应用 v1.0 | — |
+| C13 | 材积公式以每个上传工作簿的样地表为直接依据：固定胸径、a/b/c、取整位数、采伐公式、每公顷系数；未知树种不得静默套用。例外：参数「树种公式代用」显式声明（木荷=其他阔叶）可借目标，导出留痕（v1.8.2，doc/021） | 应用 v1.0 | — |
 | C14 | **上传/覆盖只走 `/admin/`**：所有 `/admin/api/*` 必须 `@admin_required`；覆盖必须服务端校验 `uploader == 当前用户 或 is_owner`，且 `confirm` 等于当前项目文件名——前端确认不算数。App 端 `POST /api/projects` 永久返回 403 指向后台 | 应用 v1.1 | 反转 v1.0「任意访问者可上传」 |
 | C15 | **程序参数 sheet 是配置，不是数据**：第一个 sheet 永远是基础数据（C12），参数表若在第一位必须明确报错；未知 key / 重复 key / 全角分隔符 / 非法取值 / 越界数值 / 隐藏列不在表头，全部带 Excel 行号报错；**无参数表时行为必须等于 v1.0 默认值** | 应用 v1.1 | 默认值部分被 C17 反转（轨迹默认关，其余不变） |
 | C16 | **登录态只读 forest-data**：`SECRET_KEY` 取自 `forest-data/web/.secret_key`，`SESSION_COOKIE_PATH` 必须 `"/"`，禁止设 `APPLICATION_ROOT`、禁止写 session（含 `session.clear()`）；跳转一律用 `request.script_root`，禁止硬编码 `/`。原因：cookie 写前缀会与门户 `Path=/` 遮蔽 → 登出不掉、换账号串号（hqz-survey H9）。守卫：`tests/test_app.GatewayMountTests` | 应用 v1.2 | 反转 v1.1「APPLICATION_ROOT=prefix 用于限定 cookie 与 https」 |

@@ -60,6 +60,9 @@ KEYS = {
     "调查树种": ("树种", None, "",
                  "调查页固定显示的树种；留空按「树种组成」拆分。多个用空格或顿号隔开；"
                  "列序按作业后蓄积降序，无数据按树种组成/本顺序"),
+    "树种公式代用": ("代用", None, "",
+                     "样地表没有材积公式的树种借哪个树种的公式，写「木荷=其他阔叶」，"
+                     "多个用空格隔开；右边必须是样地表已有的树种"),
     "轨迹采样间隔": ("数值", (1, 60), 5,
                      "记录轨迹时取点间隔（秒），越大越省电"),
 }
@@ -67,6 +70,9 @@ KEYS = {
 # 「调查树种」是给外业非技术人员的，分隔符按人怎么写都认：空格、顿号、逗号、分号、斜杠。
 # 其余列表型 key 仍走 _split（只认半角分号，全角报错），避免一个宽松口径扩散到全表。
 SPECIES_SPLIT = re.compile(r"[\s、,，;；/／|｜]+")
+
+# 「树种公式代用」的组间分隔与「调查树种」同源；组内只认 =（全角＝当场折成半角）。
+ALIAS_SEP = "="
 
 DEFAULT_SOURCE = ""
 
@@ -232,9 +238,56 @@ def _species_items(key, value, row_no, choices=None):
         if unknown:
             raise ParamError(
                 f"程序参数第{row_no}行 key「{key}」：{('、'.join(unknown))} 在样地表里没有材积公式；"
-                f"样地表现有树种：{'、'.join(choices)}"
+                f"样地表现有树种：{'、'.join(choices)}；"
+                f"确需使用请在「树种公式代用」里写成「{unknown[0]}=其他阔叶」"
             )
     return items
+
+
+def _species_aliases(key, value, row_no, choices=None):
+    """「树种公式代用」：木荷=其他阔叶 —— 名字保留，a/b/c 借目标树种。
+
+    C13 禁的是**静默**套用：山茶科的木荷不在省级材积表（39 个代码）里，给不出自己的
+    a/b/c，现场只能借阔叶类通用式。借可以，但必须由人写在参数表里，且能追溯。
+    三条硬规则，违反即带行号报错：
+    - 右边必须是样地表里真实有公式的树种（否则等于借了个空）；
+    - 左边不能在样地表里已有公式（有就不该代用，写错名字要按 C13 原样报错）；
+    - 不能自己代用自己（木荷=木荷 是无意义配置）。
+    左右都是样地表里的名字，天然排除了链式代用（A=B、B=C）——B 不可能既在表里又不在表里。
+    """
+    text = _text(value)
+    if not text:
+        return {}
+    pairs = [item for item in SPECIES_SPLIT.split(text) if item]
+    result = {}
+    for item in pairs:
+        name, sep, target = item.replace("＝", ALIAS_SEP).partition(ALIAS_SEP)
+        name, target = name.strip(), target.strip()
+        if not sep or not name or not target:
+            raise ParamError(
+                f"程序参数第{row_no}行 key「{key}」：{item!r} 不是「树种=公式树种」；"
+                f"示例 木荷=其他阔叶"
+            )
+        if name == target:
+            raise ParamError(
+                f"程序参数第{row_no}行 key「{key}」：{name} 不能用自己代用"
+            )
+        if name in result:
+            raise ParamError(
+                f"程序参数第{row_no}行 key「{key}」：树种重复 {name}；每个树种只写一次"
+            )
+        if choices is not None and target not in choices:
+            raise ParamError(
+                f"程序参数第{row_no}行 key「{key}」：代用目标 {target} 在样地表里没有材积公式；"
+                f"样地表现有树种：{'、'.join(choices)}"
+            )
+        if choices is not None and name in choices:
+            raise ParamError(
+                f"程序参数第{row_no}行 key「{key}」：{name} 在样地表已有材积公式，不需要代用；"
+                f"若树种名写错请按样地表原名修改"
+            )
+        result[name] = target
+    return result
 
 
 def parse_program_params(wb, base_headers, species_choices=None):
@@ -244,7 +297,8 @@ def parse_program_params(wb, base_headers, species_choices=None):
     species_choices: 样地表里带材积公式的树种（用于校验「调查树种」，None 表示不校验）。
     返回 dict；无参数表时返回默认值（source_sheet 为空串）。
 
-    分两遍：「功能」先落地，再按「轨迹是否开启」决定「轨迹采样间隔」是否要校验。
+    分两遍：「功能」与「树种公式代用」先落地（后者决定「调查树种」的合法名集合），
+    再按「轨迹是否开启」决定「轨迹采样间隔」是否要校验。
     表内说明本来就写着「不开轨迹时该项不生效」，所以不开轨迹时填 0 或其他越界值
     都不该拖垮整份工作簿——历史总表用 0 表示「不要轨迹」，曾导致上传被整份拒绝。
     反过来，**开了轨迹**就必须是合法值，错误在这时才暴露，不会被悄悄吃掉。
@@ -295,14 +349,21 @@ def parse_program_params(wb, base_headers, species_choices=None):
     for row_no, key, value in rows:
         if key == "功能":
             values[key] = _list_items(key, value, row_no, headers)
+        elif key == "树种公式代用":
+            values[key] = _species_aliases(key, value, row_no, species_choices)
     track_on = "轨迹" in values.get("功能", default_params()["功能"])
+    # 「调查树种」的合法名集合 = 样地表树种 + 参数里声明的代用树种（v1.8.2）：
+    # 现场把木荷写进调查树种时，它靠代用才成立，校验必须在前一遍算出来。
+    choices = None
+    if species_choices is not None:
+        choices = list(species_choices) + list(values.get("树种公式代用") or {})
 
     for row_no, key, value in rows:
-        if key == "功能":
+        if key in ("功能", "树种公式代用"):
             continue
         kind, allowed, _default, _desc = KEYS[key]
         if kind == "树种":
-            values[key] = _species_items(key, value, row_no, species_choices)
+            values[key] = _species_items(key, value, row_no, choices)
             continue
         if kind == "列表":
             values[key] = _list_items(key, value, row_no, headers)
@@ -338,6 +399,8 @@ def default_params():
             params[key] = _split(default, 0, key)
         elif kind == "树种":
             params[key] = [] if not _text(default) else _species_items(key, default, 0)
+        elif kind == "代用":
+            params[key] = {} if not _text(default) else _species_aliases(key, default, 0)
         else:
             params[key] = default
     params["source_sheet"] = DEFAULT_SOURCE

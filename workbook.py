@@ -276,6 +276,37 @@ def survey_species(record_species, params):
     return [{"name": name, "coefficient": None} for name in fixed]
 
 
+def apply_species_aliases(schema, aliases):
+    """把参数「树种公式代用」落进 schema：树种名保留，a/b/c 借目标树种，并记 borrowed_from。
+
+    C13 禁的是「静默套用」：木荷（山茶科）不在省级 39 个材积式代码里，给不出自己的 a/b/c，
+    现场只能借阔叶类通用式。借可以，但必须由人写在参数表里，且导出时能说明白借的是谁——
+    `borrowed_from` 就是那条可追溯的线，导出表按它打印「木荷→其他阔叶」。
+
+    代用只复制 a/b/c 与取整位数，不复制公式原文：公式里的单元格坐标属于目标树种那一列，
+    抄过来是错的；单株材积一律按 a×D^b×H^c 现算（calculations.unit_volume）。
+    """
+    for name, target in (aliases or {}).items():
+        source = schema["species"].get(target)
+        if source is None:
+            raise WorkbookError(
+                f"树种公式代用 {name}={target}：代用目标在样地表里没有材积公式"
+            )
+        if name in schema["species"]:
+            raise WorkbookError(
+                f"树种公式代用 {name}={target}：{name} 在样地表已有材积公式，不需要代用"
+            )
+        schema["species"][name] = {
+            "a": source["a"],
+            "b": source["b"],
+            "c": source["c"],
+            "digits": source["digits"],
+            "formula": "",
+            "borrowed_from": target,
+        }
+    return schema
+
+
 def parse_workbook(path):
     path = Path(path)
     try:
@@ -296,6 +327,8 @@ def parse_workbook(path):
         params = parse_program_params(wb, headers, species_choices=list(schema["species"]))
     except ParamError as exc:
         raise WorkbookError(str(exc)) from exc
+    # 代用必须在 missing 校验之前落地：data 里出现木荷时，它靠这条映射才算「有公式」
+    apply_species_aliases(schema, params.get("树种公式代用"))
     available = set(schema["species"])
     missing = sorted({item["name"] for row in records for item in row["species"]} - available)
     if missing:
