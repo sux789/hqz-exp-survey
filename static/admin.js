@@ -55,29 +55,81 @@ function paramSummary(params) {
 }
 
 // ── 项目列表 ──────────────────────────────────────────────
-async function loadProjects() {
-  const data = await api('/admin/api/projects');
-  state.projects = data.projects;
-  const rows = state.projects.map((project) => {
-    const disabled = project.can_overwrite ? '' : 'disabled title="只有上传人本人或管理员可以覆盖"';
-    return `<tr>
-      <td><strong>${escapeHtml(project.filename)}</strong><small>${escapeHtml(project.id.slice(0, 8))}</small></td>
+function projectRow(project) {
+  // 软删除（C25）：is_active=0 仍在后台可见，只是从 App 列表与调查页消失
+  const archived = project.is_active === 0;
+  const disabled = archived
+    ? 'disabled title="项目已隐藏，请先恢复"'
+    : (project.can_overwrite ? '' : 'disabled title="只有上传人本人或管理员可以覆盖"');
+  const name = `<strong>${escapeHtml(project.filename)}${archived ? '<span class="tag-hidden">已隐藏</span>' : ''}</strong><small>${escapeHtml(project.id.slice(0, 8))}</small>`;
+  const actions = archived
+    ? `<button class="button secondary small" type="button" data-restore="${project.id}">恢复显示</button>
+       <a class="button secondary small" href="${url(`/admin/api/projects/${project.id}/source`)}">下载源文件</a>`
+    : `<button class="button secondary small" type="button" data-update="${project.id}" ${disabled}>覆盖更新</button>
+       <a class="button secondary small" href="${url(`/admin/api/projects/${project.id}/source`)}">下载源文件</a>
+       <button class="button danger small" type="button" data-archive="${project.id}">隐藏</button>`;
+  return `<tr class="${archived ? 'archived' : ''}">
+      <td>${name}</td>
       <td>${project.subcompartment_count}</td>
       <td>${paramSummary(project.params)}</td>
       <td>${escapeHtml(project.uploader || '—')}</td>
       <td>${formatTime(project.uploaded_at)}</td>
-      <td class="row-actions">
-        <button class="button secondary small" type="button" data-update="${project.id}" ${disabled}>覆盖更新</button>
-        <a class="button secondary small" href="${url(`/admin/api/projects/${project.id}/source`)}">下载源文件</a>
-      </td>
+      <td class="row-actions">${actions}</td>
     </tr>`;
-  }).join('');
-  $('#projectRows').innerHTML = rows;
-  $('#projectCount').textContent = `${state.projects.length} 个`;
+}
+
+async function loadProjects() {
+  const data = await api('/admin/api/projects');
+  state.projects = data.projects;
+  $('#projectRows').innerHTML = state.projects.map(projectRow).join('');
+  const hidden = state.projects.filter((project) => project.is_active === 0).length;
+  const active = state.projects.length - hidden;
+  $('#projectCount').textContent = hidden ? `在用 ${active} 个 · 已隐藏 ${hidden} 个` : `${active} 个`;
   $('#emptyProjects').classList.toggle('hidden', state.projects.length > 0);
   document.querySelectorAll('[data-update]').forEach((button) => {
     button.addEventListener('click', () => openUpdate(button.dataset.update));
   });
+  document.querySelectorAll('[data-archive]').forEach((button) => {
+    button.addEventListener('click', () => archiveProject(button.dataset.archive));
+  });
+  document.querySelectorAll('[data-restore]').forEach((button) => {
+    button.addEventListener('click', () => restoreProject(button.dataset.restore));
+  });
+}
+
+async function archiveProject(projectId) {
+  const project = state.projects.find((item) => item.id === projectId);
+  if (!project) return;
+  // 与覆盖同一条确认口径：手打文件名，避免把「隐藏」点成误操作
+  const typed = window.prompt(
+    `隐藏后不会删除任何数据：源文件、小班、样地、调查、照片、轨迹全部保留，\n`
+    + `只是 App 列表和调查页不再显示，随时可在本页「恢复显示」。\n\n`
+    + `请照原样输入项目文件名确认：`,
+  );
+  if (typed === null) return;
+  if (typed.trim() !== project.filename) {
+    toast('确认名称不一致：请照原样输入项目文件名', true);
+    return;
+  }
+  const form = new FormData();
+  form.append('confirm', typed.trim());
+  try {
+    await api(`/admin/api/projects/${projectId}/archive`, { method: 'POST', body: form });
+    toast('已隐藏：数据保留，可在「已隐藏」行恢复');
+    await loadProjects();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function restoreProject(projectId) {
+  try {
+    await api(`/admin/api/projects/${projectId}/restore`, { method: 'POST' });
+    toast('已恢复显示');
+    await loadProjects();
+  } catch (error) {
+    toast(error.message, true);
+  }
 }
 
 // ── 上传新项目 ────────────────────────────────────────────

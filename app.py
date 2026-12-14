@@ -110,7 +110,7 @@ MIGRATIONS = (
 # 静态资源版本：每次发版递增，模板把它拼到 ?v= 上。
 # 原因：Capacitor WebView 会把 app.js 缓存到本地，HTML 改了但 JS 还是旧的 →
 # 旧页面继续 POST 已删除的 /api/login，拿到 404 HTML 就报 "is not valid JSON"。
-ASSET_VERSION = "v1.8.6"
+ASSET_VERSION = "v1.8.7"
 
 
 def parse_blob(filename, blob):
@@ -320,6 +320,8 @@ def create_app(prefix="", test_config=None):
             "subcompartment_count": count,
             "photo_count": photos,
             "params": params_of(row),
+            # 软删除（C25）：0 = 已隐藏，源文件与小班数据都还在，后台可恢复
+            "is_active": row["is_active"] if "is_active" in row.keys() else 1,
         }
 
     def photo_json(photo):
@@ -387,7 +389,7 @@ def create_app(prefix="", test_config=None):
         row = get_db().execute("""
             SELECT s.*, p.filename AS project_filename, p.schema_json, p.params_json
             FROM subcompartments s JOIN projects p ON p.id = s.project_id
-            WHERE s.id = ?
+            WHERE s.id = ? AND COALESCE(p.is_active, 1) = 1
         """, (sub_id,)).fetchone()
         if row is None:
             raise WorkbookError("小班不存在")
@@ -550,7 +552,11 @@ def create_app(prefix="", test_config=None):
     @auth.login_required
     def project_detail(project_id):
         db = get_db()
-        project = db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        # 已隐藏项目等同不存在（C25）：列表、详情、导出、小班页一起挡住，
+        # 否则 App 侧缓存的项目 id 仍能打开「已隐藏」的数据
+        project = db.execute(
+            "SELECT * FROM projects WHERE id = ? AND COALESCE(is_active, 1) = 1", (project_id,)
+        ).fetchone()
         if project is None:
             raise WorkbookError("项目不存在")
         rows = db.execute(
@@ -579,7 +585,9 @@ def create_app(prefix="", test_config=None):
     def project_export(project_id):
         """全部小班 → 一个 xlsx，每个小班一张 sheet（C18）。"""
         db = get_db()
-        project = db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        project = db.execute(
+            "SELECT * FROM projects WHERE id = ? AND COALESCE(is_active, 1) = 1", (project_id,)
+        ).fetchone()
         if project is None:
             raise WorkbookError("项目不存在")
         rows = db.execute(
@@ -1063,7 +1071,10 @@ def create_app(prefix="", test_config=None):
     @auth.admin_required
     def admin_projects():
         user = auth.current_user()
-        rows = get_db().execute("SELECT * FROM projects ORDER BY uploaded_at DESC").fetchall()
+        # 后台必须看见已隐藏的项目，否则隐藏后就没有恢复入口（C25）
+        rows = get_db().execute(
+            "SELECT * FROM projects ORDER BY COALESCE(is_active, 1) DESC, uploaded_at DESC"
+        ).fetchall()
         return jsonify(projects=[{
             **project_json(row),
             "can_overwrite": auth.can_overwrite(user, row["uploader"]),
@@ -1082,6 +1093,40 @@ def create_app(prefix="", test_config=None):
             lambda: insert_project(filename, stored_name, parsed, user["username"]))
         row = get_db().execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
         return jsonify(ok=True, project=project_json(row)), 201
+
+    @bp.post("/admin/api/projects/<project_id>/archive")
+    @auth.admin_required
+    def admin_archive(project_id):
+        """软删除（C25）：只置 is_active=0。
+
+        源文件、小班、样地、调查数据、照片、轨迹全部保留；App 列表/详情/导出/小班页
+        统一按「不存在」处理，后台「已隐藏」区仍可下载与恢复。物理删除不做，
+        因为上传错的文件往往只是选错版本，数据本身仍要能用。
+        """
+        db = get_db()
+        project = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        if project is None:
+            raise WorkbookError("项目不存在")
+        confirm = (request.form.get("confirm") or "").strip()
+        if confirm != project["filename"]:
+            return jsonify(error="确认名称不一致：请照原样输入要隐藏的项目文件名"), 400
+        with db:
+            db.execute("UPDATE projects SET is_active=0 WHERE id=?", (project_id,))
+        row = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        return jsonify(ok=True, project=project_json(row))
+
+    @bp.post("/admin/api/projects/<project_id>/restore")
+    @auth.admin_required
+    def admin_restore(project_id):
+        """恢复软删除：幂等，已是启用状态也返回成功。"""
+        db = get_db()
+        project = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        if project is None:
+            raise WorkbookError("项目不存在")
+        with db:
+            db.execute("UPDATE projects SET is_active=1 WHERE id=?", (project_id,))
+        row = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        return jsonify(ok=True, project=project_json(row))
 
     def numbers_of(records):
         return [str(record["fields"].get("number") or "").strip() for record in records]
@@ -1190,6 +1235,9 @@ def create_app(prefix="", test_config=None):
                 f"该项目由「{project['uploader'] or '未知'}」上传，"
                 "只有上传人本人或管理员可以覆盖"
             )), 403
+        # 已隐藏项目先恢复再覆盖：否则覆盖成功却仍不在 App 列表里，看起来像没生效（C25）
+        if "is_active" in project.keys() and not project["is_active"]:
+            return jsonify(error="该项目已隐藏，请先在列表里恢复，再覆盖更新"), 400
 
         filename, blob = parse_upload(request.files.get("file"))
         parsed = parse_blob(filename, blob)

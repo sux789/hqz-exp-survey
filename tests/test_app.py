@@ -654,6 +654,53 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertIn("/admin/", response.get_json()["error"])
 
+    # ── 软删除（C25）────────────────────────────────────────
+    def test_archive_hides_project_but_keeps_data_and_restores(self):
+        """上传错文件：隐藏后 App 列表/详情/导出/小班页都当不存在，后台仍可恢复。"""
+        project = self.project
+        sub_id = self.first_sub()
+        archive_url = f"/admin/api/projects/{project['id']}/archive"
+
+        # 与覆盖同一条确认口径：文件名必须一字不差
+        response = self.client.post(archive_url, data={"confirm": "另一个文件.xlsx"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("确认名称不一致", response.get_json()["error"])
+
+        response = self.client.post(archive_url, data={"confirm": project["filename"]})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["project"]["is_active"], 0)
+
+        ids = [item["id"] for item in self.client.get("/api/projects").get_json()["projects"]]
+        self.assertNotIn(project["id"], ids)
+        self.assertEqual(self.client.get(f"/api/projects/{project['id']}").status_code, 400)
+        self.assertEqual(
+            self.client.get(f"/api/projects/{project['id']}/export.xlsx").status_code, 400)
+        self.assertEqual(self.client.get(f"/api/subcompartments/{sub_id}").status_code, 400)
+
+        # 数据没有删：后台仍列出来（供恢复与下载源文件）
+        rows = self.client.get("/admin/api/projects").get_json()["projects"]
+        archived = [row for row in rows if row["id"] == project["id"]]
+        self.assertEqual(len(archived), 1)
+        self.assertEqual(archived[0]["is_active"], 0)
+        source = self.client.get(f"/admin/api/projects/{project['id']}/source")
+        self.assertEqual(source.status_code, 200)
+
+        response = self.client.post(f"/admin/api/projects/{project['id']}/restore")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["project"]["is_active"], 1)
+        restored = self.client.get(f"/api/projects/{project['id']}")
+        self.assertEqual(restored.status_code, 200)
+        self.assertEqual(restored.get_json()["subcompartment_count"], project["subcompartment_count"])
+
+    def test_archive_requires_admin(self):
+        self.logout()
+        self.login(2)
+        response = self.client.post(
+            f"/admin/api/projects/{self.project['id']}/archive",
+            data={"confirm": self.project["filename"]},
+        )
+        self.assertEqual(response.status_code, 403)
+
     def test_legacy_login_endpoints_stay_json(self):
         """旧 WebView 缓存的 app.js 还会打这两个接口：必须回 JSON，不能回 404 HTML。"""
         response = self.client.post("/api/login", json={"username": "a", "password": "b"})
