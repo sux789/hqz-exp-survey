@@ -4,9 +4,9 @@
  * 覆盖 static/photo_tpl.js 的纯逻辑：
  *   · 项目名称留空 → 回落 App 名「抚育调查」
  *   · {{占位符}} 渲染（未知占位符替换为空，参数解析阶段已拒收，这里只兜住不崩）
- *   · 相册子目录：默认 {{项目名称}}/{{小班号}}；非法字符清洗；. / .. 段剔除
+ *   · 相册子目录：默认 {{项目名称}}/{{小班号}}；非法字符清洗；. / .. 段剔除；{{林班号}} 占位符
  *   · 文件名：默认模板；非法字符清洗；模板为空时按项目名+小班+样地+时间兜底
- *   · 水印行：项目名 → 小班/样地 → 说明 → 时间 → 坐标；开关去掉某项就不出现
+ *   · 水印行：项目名 → 林班 → 小班/样地 → 说明 → 时间 → 坐标；开关去掉某项就不出现
  *
  * 为什么值得单独测：这几条字符串直接决定照片落到相册的哪个文件夹、叫什么名字。
  * 写错了不会报错，只会让两万张照片堆在同一个目录里、事后按小班找不回来。
@@ -20,7 +20,7 @@ function ok(name, cond, detail) {
 }
 
 const WHEN = new Date(2026, 10, 23, 11, 5, 9);   // 2026-11-23 11:05:09
-const INFO = { number: 'XP-01', plotNo: '2' };
+const INFO = { compartment: '22', number: 'XP-01', plotNo: '2' };
 
 console.log('=== A. 上下文 ===');
 const ctx = T.context({ 项目名称: '2025年度中幼林抚育', 说明: '外业现地调查' }, INFO, WHEN);
@@ -28,6 +28,7 @@ ok('A1 项目名称原样带入', ctx.项目名称 === '2025年度中幼林抚�
 ok('A2 时间用紧凑格式 YYYYMMDD_HHMMSS', ctx.时间 === '20261123_110509', ctx.时间);
 ok('A3 时间显示用可读格式', ctx.时间显示 === '2026-11-23 11:05:09', ctx.时间显示);
 ok('A4 小班/样地取自当前样地', ctx.小班号 === 'XP-01' && ctx.样地号 === '2');
+ok('A4b 林班号取自当前小班（v1.8.10）', ctx.林班号 === '22', ctx.林班号);
 
 const blank = T.context({}, INFO, WHEN);
 ok('A5 没有项目名称 → 回落 App 名', blank.项目名称 === T.APP_NAME, blank.项目名称);
@@ -57,6 +58,8 @@ ok('C5 . 与 .. 段被剔除（防路径穿越）',
   T.albumSubdir({ 目录: '../{{项目名称}}/./{{小班号}}' }, ctx) === '2025年度中幼林抚育/XP-01');
 ok('C6 全空目录 → 回落到项目名（不产生空路径）',
   T.albumSubdir({ 目录: '/' }, T.context({}, { number: '' }, WHEN)) === T.APP_NAME);
+ok('C7 目录模板可用 {{林班号}}',
+  T.albumSubdir({ 目录: '{{项目名称}}/{{林班号}}_{{小班号}}' }, ctx) === '2025年度中幼林抚育/22_XP-01');
 
 console.log('\n=== D. 文件名 ===');
 ok('D1 默认模板：项目名_小班号_样地N_时间',
@@ -98,6 +101,20 @@ ok('E6 没有定位时写「定位未获取」而不是留空',
 ok('E7 样地号缺失时不出现空的「样地：」',
   JSON.stringify(T.watermarkLines({ 水印内容: ['小班'] }, T.context({ 项目名称: 'X' }, { number: 'XP-9' }, WHEN), null))
     === JSON.stringify(['小班：XP-9']));
+ok('E8 水印项「林班」单独成行排在小班前（v1.8.10）',
+  JSON.stringify(T.watermarkLines({ 水印内容: ['项目名称', '林班', '小班', '时间', '坐标'] }, plainCtx, '1,2'))
+    === JSON.stringify([
+      '2025年度中幼林抚育',
+      '林班：22',
+      '小班：XP-01  样地：2',
+      '时间：2026-11-23 11:05:09',
+      '坐标：1,2',
+    ]));
+ok('E9 老数据没有林班号 → 林班行整行不出现',
+  JSON.stringify(T.watermarkLines({ 水印内容: ['林班', '小班'] }, T.context({}, { number: 'XP-9', plotNo: '1' }, WHEN), null))
+    === JSON.stringify(['小班：XP-9  样地：1']));
+ok('E10 水印内容未选「林班」→ 不显示林班行',
+  T.watermarkLines(marks, plainCtx, '1,2').every((line) => !line.startsWith('林班')));
 
 console.log('\n' + '='.repeat(62));
 console.log('通过 ' + pass + ' / 失败 ' + fail);

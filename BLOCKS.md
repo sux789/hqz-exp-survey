@@ -18,6 +18,6 @@
 | B12 | 照片命名/目录/水印行 + EXIF 读回写 | `static/photo_tpl.js` `static/photo_exif.js` `static/vendor/piexif.js` | 参数+样地+原片 | 文件名/目录/水印/带 EXIF 图 | B4 |
 | B13 | 原生相机 + 相册写入 | `android/app/src/main/java/top/bibook/expsurvey/AppPermissionsPlugin.java` | takePhoto/savePhoto | 相册路径 | Capacitor |
 
-> 契约补充：B7 覆盖判定必须在后端（前端 disabled 只影响体验）；B8 报错必须带 Excel 行号且默认值等于 v1.0；B10 的 App 是远程 URL 壳，改网页不必重新出包。
+> 契约补充：B7 覆盖判定必须在后端（前端 disabled 只影响体验）；B8 报错必须带 Excel 行号且默认值等于 v1.0；B10 的 App 是远程 URL 壳，改网页不必重新出包；覆盖主键取自 B8「唯一ID列」，B1/B3 不写死列名。
 
 > 契约：B1 对坏数据抛出带 Excel 行号的 WorkbookError；B2 单株和径阶材积按源表位数取整；B3 不返回服务器文件路径；B4 修改后自动保存；B6 使用隔离测试数据库与 Chrome 配置。

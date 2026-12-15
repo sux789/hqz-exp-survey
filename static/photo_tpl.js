@@ -5,8 +5,8 @@
  *
  * 背景（doc/010）：照片不再上传服务器，改为写入手机系统相册
  *   Pictures/{目录}/{文件名}.jpg
- * 目录与文件名都由「程序参数」sheet 的模板决定，占位符只有五个（param_parser 已校验）：
- *   {{项目名称}} {{说明}} {{小班号}} {{样地号}} {{时间}}
+ * 目录与文件名都由「程序参数」sheet 的模板决定，占位符六个（param_parser 已校验）：
+ *   {{项目名称}} {{说明}} {{林班号}} {{小班号}} {{样地号}} {{时间}}
  * 项目名称留空时用 App 名兜底 —— 兜底值只在这里出现一处，别在调用方再写一遍。
  */
 (function (global) {
@@ -53,6 +53,7 @@
     return {
       项目名称: text(p.项目名称) || APP_NAME,
       说明: text(p.说明),
+      林班号: text(info && info.compartment),
       小班号: text(info && info.number),
       样地号: text(info && info.plotNo),
       时间: fileStamp(moment),
@@ -87,12 +88,14 @@
     return sanitizeSeg(raw, sanitizeSeg(fallback, 'photo'));
   }
 
-  /** 水印逐行内容。顺序固定：项目名 → 小班/样地 → 说明 → 时间 → 坐标。
-   *  「小班」一项同时带出样地号 —— 一个 小班常有多块样地，只写小班没法区分照片属于哪块。 */
+  /** 水印逐行内容。顺序固定：项目名 → 林班 → 小班/样地 → 说明 → 时间 → 坐标。
+   *  「小班」一项同时带出样地号 —— 一个 小班常有多块样地，只写小班没法区分照片属于哪块。
+   *  「林班」单列一行排在小班前（v1.8.10）；老数据没有林班号时整行不出现，不留空标签。 */
   function watermarkLines(params, ctx, coordinates) {
     const marks = (params && Array.isArray(params.水印内容) ? params.水印内容 : []) || [];
     const lines = [];
     if (marks.includes('项目名称')) lines.push(ctx.项目名称);
+    if (marks.includes('林班') && ctx.林班号) lines.push(`林班：${ctx.林班号}`);
     if (marks.includes('小班')) {
       const parts = [];
       if (ctx.小班号) parts.push(`小班：${ctx.小班号}`);

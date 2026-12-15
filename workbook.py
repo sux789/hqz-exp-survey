@@ -10,11 +10,13 @@ from openpyxl.utils import get_column_letter
 import sys as _sys
 _param_parser = _sys.modules.get("expsurvey_param_parser")
 if _param_parser is None:
-    from param_parser import ParamError, find_param_sheet, parse_program_params
+    from param_parser import (ParamError, find_param_sheet, parse_program_params,
+                              peek_param_value)
 else:
     ParamError = _param_parser.ParamError
     find_param_sheet = _param_parser.find_param_sheet
     parse_program_params = _param_parser.parse_program_params
+    peek_param_value = _param_parser.peek_param_value
 
 
 class WorkbookError(ValueError):
@@ -25,6 +27,8 @@ ALIASES = {
     "section": ["标段"],
     "township": ["乡镇（林场）", "乡镇(林场)", "乡镇", "林场"],
     "village": ["村委会", "村"],
+    # 林班号（v1.8.10）：照片目录/文件名占位符 {{林班号}} 与水印「林班」行取值
+    "compartment": ["林班号", "林班"],
     "number": ["小班号"],
     "area": ["小班面积"],
     "composition": ["树种组成"],
@@ -65,17 +69,47 @@ def merged_value(ws, row, column):
     return None
 
 
-def find_base_headers(ws):
-    header_row = None
+def uid_text(value):
+    """唯一ID列的取值 → 文本。12 与 12.0 视为同一个小班（Excel 里的数字号很常见）。
+
+    覆盖更新靠这个字符串对齐，写库和读库两边必须用同一套换算，否则「匹配 0」的
+    假象会让人反复重传文件。
+    """
+    if value is None or value == "":
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else str(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    return str(value).strip()
+
+
+def _locate_header_row(ws, name):
     for row in range(1, min(ws.max_row, 15) + 1):
         for column in range(1, ws.max_column + 1):
-            if normalize(merged_value(ws, row, column)) == "小班号":
-                header_row = row
-                break
-        if header_row:
-            break
+            if normalize(merged_value(ws, row, column)) == name:
+                return row
+    return None
+
+
+def find_base_headers(ws, id_column=None):
+    """定位第一个 sheet 的表头行。
+
+    id_column：参数「唯一ID列」（v1.8.8）。先按「小班号」找表头，找不到才退到配置的
+    唯一ID列——默认工作簿完全走老路径；只有显式换了列名（表里没有小班号列）时才走新路径。
+    """
+    id_column = normalize(id_column) if id_column else ""
+    header_row = _locate_header_row(ws, "小班号")
+    if not header_row and id_column and id_column != "小班号":
+        header_row = _locate_header_row(ws, id_column)
     if not header_row:
-        raise WorkbookError("第一个 sheet 未找到“小班号”表头")
+        wanted = []
+        for name in ("小班号", id_column):
+            if name and name not in wanted:
+                wanted.append(name)
+        raise WorkbookError(f"第一个 sheet 未找到“{'”或“'.join(wanted)}”表头")
 
     data_start = header_row + 1
     for merged in ws.merged_cells.ranges:
@@ -101,6 +135,11 @@ def find_base_headers(ws):
                 break
     for required in ("number", "composition"):
         if required not in fields:
+            # 表里没有「小班号」但参数指了唯一ID列：用它顶替显示/导出用的班号，
+            # 否则这类表连表头都过不了（v1.8.8）
+            if required == "number" and id_column and id_column in names:
+                fields["number"] = id_column
+                continue
             raise WorkbookError(f"第一个 sheet 缺少必需字段：{required}")
     return header_row, data_start, headers, fields
 
@@ -125,17 +164,50 @@ def parse_composition(value, row_number):
     return result
 
 
-def parse_base_rows(ws):
-    _, data_start, headers, fields = find_base_headers(ws)
-    records = []
+def parse_base_rows(ws, header_row=None, data_start=None, headers=None, fields=None,
+                    id_column=None):
+    """读基础数据行，并按「唯一ID列」做上传检查（v1.8.8）。
+
+    两条硬检查都在这里炸掉、都带 Excel 行号：
+    - 唯一ID为空 —— 这一行永远对不上覆盖更新，只能当新增；
+    - 唯一ID重复 —— 覆盖时两条不同的班会被并成一条，调查数据/照片跟着串，宁可拒收。
+
+    id_column 为空（无参数表）时就是「小班号」，与 v1.8.7 同义。
+    """
+    if headers is None:
+        header_row, data_start, headers, fields = find_base_headers(ws, id_column)
+    names = [name for _, name in headers]
+    id_name = normalize(id_column) if id_column else ""
+    if id_name not in names:
+        id_name = fields["number"]
+
+    raws = []
+    seen = {}
     for row_number in range(data_start, ws.max_row + 1):
         values = [ws.cell(row_number, column).value for column, _ in headers]
         if all(value is None or str(value).strip() == "" for value in values):
             continue
         data = {name: json_value(value) for (_, name), value in zip(headers, values)}
-        number = data.get(fields["number"])
-        if number is None or str(number).strip() == "":
-            raise WorkbookError(f"第 {row_number} 行：小班号为空")
+        uid = uid_text(data.get(id_name))
+        if not uid:
+            raise WorkbookError(f"第 {row_number} 行：「{id_name}」为空")
+        seen.setdefault(uid, []).append(row_number)
+        raws.append((row_number, data, uid))
+
+    repeated = [(uid, rows) for uid, rows in seen.items() if len(rows) > 1]
+    if repeated:
+        detail = "；".join(
+            f"{uid}（第{'、'.join(str(row) for row in rows[:5])}行）"
+            for uid, rows in repeated[:5]
+        )
+        raise WorkbookError(
+            f"唯一ID列「{id_name}」在表内重复：{detail}；"
+            f"覆盖更新会把重复的两条并成一条。"
+            f"请在「程序参数」里把「唯一ID列」设为真正唯一的列（如调查编号）"
+        )
+
+    records = []
+    for row_number, data, uid in raws:
         species = parse_composition(data.get(fields["composition"]), row_number)
         field_values = {key: data.get(column) for key, column in fields.items()}
         records.append({
@@ -143,10 +215,12 @@ def parse_base_rows(ws):
             "data": data,
             "fields": field_values,
             "species": species,
+            # 覆盖更新的主键：由参数「唯一ID列」定，默认小班号（v1.8.8）
+            "uid": uid,
         })
     if not records:
         raise WorkbookError("第一个 sheet 没有调查基础数据")
-    return records, fields, [name for _, name in headers]
+    return records, fields, names
 
 
 NUMBER = r"(?:\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?|\.\d+)"
@@ -321,7 +395,13 @@ def parse_workbook(path):
             "第一个 sheet 是「程序参数」；第一个 sheet 必须是调查基础数据（C12），"
             "请把程序参数放到后面的 sheet"
         )
-    records, fields, headers = parse_base_rows(first)
+    # 唯一ID列可能不是「小班号」：先只读取列名，才能定位表头；校验仍只发生在下面
+    # parse_program_params（一条配置只报一次，且带 Excel 行号）（v1.8.8）
+    try:
+        id_hint = peek_param_value(wb, "唯一ID列")
+    except ParamError as exc:
+        raise WorkbookError(str(exc)) from exc
+    records, fields, headers = parse_base_rows(first, id_column=id_hint)
     schema = parse_plot_schema(wb)
     try:
         params = parse_program_params(wb, headers, species_choices=list(schema["species"]))
@@ -333,4 +413,6 @@ def parse_workbook(path):
     missing = sorted({item["name"] for row in records for item in row["species"]} - available)
     if missing:
         raise WorkbookError(f"样地表缺少树种公式：{', '.join(missing)}")
-    return {"records": records, "fields": fields, "schema": schema, "params": params}
+    return {"records": records, "fields": fields, "schema": schema, "params": params,
+            # 覆盖更新用它的值对齐；默认小班号（v1.8.8）
+            "id_column": params.get("唯一ID列") or "小班号"}

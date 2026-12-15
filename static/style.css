@@ -76,6 +76,9 @@ input:focus, select:focus { border-color: var(--green-2); box-shadow: 0 0 0 3px 
 .data-table td { padding: 12px 13px; border-top: 1px solid #edf0ee; white-space: nowrap; }
 .data-table tbody tr:hover { background: #f8fbf9; }
 .sub-link { border: 0; padding: 0; color: var(--green-2); background: none; cursor: pointer; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
+/* 主键列（参数「唯一ID列」，v1.8.9）：钉在最左，底色稍深，横向滚动时不至于认错列 */
+.data-table th.primary-col { position: sticky; left: 0; z-index: 2; color: var(--green); background: #eef4ef; }
+.data-table td.primary-col { position: sticky; left: 0; z-index: 1; background: #fff; box-shadow: inset -1px 0 0 #edf0ee; }
 .status-pill { display: inline-flex; padding: 3px 8px; border-radius: 99px; color: #66736b; background: #eef1ef; font-size: 11px; }
 .status-pill.done { color: var(--green); background: var(--green-soft); }
 .survey-heading { align-items: center; margin-bottom: 18px; }

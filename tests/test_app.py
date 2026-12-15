@@ -21,6 +21,7 @@ from workbook import WorkbookError, parse_workbook, survey_species
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "data" / "中幼林抚育林木采伐调查设计总表.xlsx"
+WEIXIN = ROOT / "tpl" / "威信中幼林抚育林木采伐调查设计.上线版.xlsx"
 
 FOREST_SCHEMA = """
 CREATE TABLE users (
@@ -91,11 +92,88 @@ def workbook_with_composition(text, name="改组成.xlsx"):
         return path.read_bytes()
 
 
+def workbook_with_unique_column(header="调查编号", param_rows=(), duplicate_numbers=False,
+                                duplicate_uids=False, name="唯一列.xlsx"):
+    """复制真实工作簿：末尾追加一列唯一编号（U0001…），用于「唯一ID列」用例。
+
+    - duplicate_numbers=True：前两行小班号改成同一个值（模拟跨村重名，真实总表会这样）；
+    - duplicate_uids=True：前两行唯一列改成同一个值（模拟坏表，验证上传检查）。
+    """
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / name
+        shutil.copy(SAMPLE, path)
+        wb = load_workbook(path)
+        ws = wb.worksheets[0]
+        header_row = column = None
+        for row in range(1, 16):
+            for col in range(1, ws.max_column + 1):
+                value = str(ws.cell(row, col).value or "").replace("\n", "").strip()
+                if value == "小班号":
+                    header_row, column = row, col
+                    break
+            if header_row:
+                break
+        data_start = header_row + 1
+        for merged in ws.merged_cells.ranges:
+            if merged.min_row <= header_row <= merged.max_row:
+                data_start = max(data_start, merged.max_row + 1)
+        uid_column = ws.max_column + 1
+        ws.cell(header_row, uid_column).value = header
+        rows = []
+        for row in range(data_start, ws.max_row + 1):
+            values = [ws.cell(row, col).value for col in range(1, ws.max_column + 1)]
+            if all(value is None or str(value).strip() == "" for value in values):
+                continue
+            rows.append(row)
+        for index, row in enumerate(rows, start=1):
+            ws.cell(row, uid_column).value = f"U{index:04d}"
+        if duplicate_numbers and len(rows) >= 2:
+            ws.cell(rows[1], column).value = ws.cell(rows[0], column).value
+        if duplicate_uids and len(rows) >= 2:
+            ws.cell(rows[1], uid_column).value = ws.cell(rows[0], uid_column).value
+        if param_rows:
+            params = wb.create_sheet("程序参数")
+            params.append(["key", "value", "类型", "默认值", "说明", "示例"])
+            for item in param_rows:
+                params.append(list(item))
+        wb.save(path)
+        return path.read_bytes()
+
+def workbook_with_renamed_number(new_name, with_param=True, name="改名小班.xlsx"):
+    """把第一个 sheet 的「小班号」表头整体改名（模拟「表里根本没有小班号列」的老系统导出）。
+
+    with_param=True 时同时写参数表 `唯一ID列 = 新列名` —— 用来验证表头定位与显示键的兜底。
+    """
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / name
+        shutil.copy(SAMPLE, path)
+        wb = load_workbook(path)
+        ws = wb.worksheets[0]
+        for row in range(1, 16):
+            for col in range(1, ws.max_column + 1):
+                value = str(ws.cell(row, col).value or "").replace("\n", "").strip()
+                if value == "小班号":
+                    ws.cell(row, col).value = new_name
+                    break
+            else:
+                continue
+            break
+        if with_param:
+            params = wb.create_sheet("程序参数")
+            params.append(["key", "value", "类型", "默认值", "说明", "示例"])
+            params.append(["唯一ID列", new_name, "列名", "小班号", "", ""])
+        wb.save(path)
+        return path.read_bytes()
+
+
 class WorkbookTests(unittest.TestCase):
     def test_parse_base_data_and_plot_schema(self):
         parsed = parse_workbook(SAMPLE)
         self.assertEqual(len(parsed["records"]), 684)
         self.assertEqual(parsed["records"][0]["fields"]["number"], "XP-01")
+        # v1.8.8：覆盖主键默认就是小班号，无参数表时行为与 v1.8.7 完全一致
+        self.assertEqual(parsed["id_column"], "小班号")
+        self.assertEqual(parsed["records"][0]["uid"], "XP-01")
         self.assertEqual([item["name"] for item in parsed["records"][0]["species"]], ["云南松", "其他阔叶"])
         self.assertEqual(parsed["schema"]["diameters"], list(range(6, 51, 2)))
         self.assertEqual(set(parsed["schema"]["species"]), {"云南松", "油杉", "其他阔叶", "栎类"})
@@ -112,7 +190,8 @@ class WorkbookTests(unittest.TestCase):
         self.assertEqual(params["说明"], "")
         self.assertEqual(params["目录"], "{{项目名称}}/{{小班号}}")
         self.assertEqual(params["相片文件名"], "{{项目名称}}_{{小班号}}_样地{{样地号}}_{{时间}}")
-        self.assertEqual(params["水印内容"], ["项目名称", "小班", "时间", "坐标"])
+        self.assertEqual(params["水印内容"], ["项目名称", "林班", "小班", "时间", "坐标"])  # v1.8.10 林班在小班前
+        self.assertEqual(params["唯一ID列"], "小班号")      # v1.8.8 默认小班号
 
     def test_grouped_volume_matches_sample_formula(self):
         parsed = parse_workbook(SAMPLE)
@@ -289,6 +368,20 @@ class WorkbookTests(unittest.TestCase):
         self.assertEqual(params["水印内容"], ["项目名称", "小班", "时间"])
         self.assertEqual(public_params(params)["项目名称"], "2025年度中幼林抚育")
 
+    def test_param_sheet_accepts_forest_compartment_placeholder(self):
+        """v1.8.10：目录/文件名可用 {{林班号}}，水印内容可含「林班」项。"""
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "林班参数.xlsx"
+            path.write_bytes(workbook_with_params([
+                ["目录", "{{项目名称}}/{{林班号}}_{{小班号}}", "模板", "", "", ""],
+                ["相片文件名", "{{项目名称}}_林班{{林班号}}小班{{小班号}}", "模板", "", "", ""],
+                ["水印内容", "项目名称;林班;小班;时间;坐标", "列表", "", "", ""],
+            ]))
+            params = parse_workbook(path)["params"]
+        self.assertEqual(params["目录"], "{{项目名称}}/{{林班号}}_{{小班号}}")
+        self.assertEqual(params["相片文件名"], "{{项目名称}}_林班{{林班号}}小班{{小班号}}")
+        self.assertEqual(params["水印内容"], ["项目名称", "林班", "小班", "时间", "坐标"])
+
     def test_param_sheet_rejects_bad_photo_templates(self):
         """写错的占位符/破坏相册路径的值必须当场报错，不能静默变成空字符串。"""
         cases = [
@@ -316,6 +409,8 @@ class WorkbookTests(unittest.TestCase):
             ([["压缩最长边", "100"]], "超出范围"),
             ([["未知键", "1"]], "未知 key"),
             ([["不显示列", "不存在的列"]], "不在基础数据表头中"),
+            ([["唯一ID列", "不存在的列"]], "不在基础数据表头中"),
+            ([["唯一ID列", ""]], "不能为空"),
         ]
         for rows, expected in cases:
             with self.subTest(expected=expected):
@@ -326,6 +421,63 @@ class WorkbookTests(unittest.TestCase):
                         parse_workbook(path)
                 self.assertIn(expected, str(ctx.exception))
                 self.assertIn("第2行", str(ctx.exception))
+
+    def test_unique_id_column_can_be_another_header(self):
+        """v1.8.8：小班号跨村重名时，参数指一列真正唯一的（调查编号）就能正常上传。"""
+        blob = workbook_with_unique_column(
+            param_rows=[["唯一ID列", "调查编号", "列名", "小班号", "", ""]],
+            duplicate_numbers=True,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "唯一列.xlsx"
+            path.write_bytes(blob)
+            parsed = parse_workbook(path)
+        self.assertEqual(parsed["id_column"], "调查编号")
+        self.assertEqual(parsed["params"]["唯一ID列"], "调查编号")
+        self.assertEqual(parsed["records"][0]["uid"], "U0001")
+        # 小班号仍按原表保留（前两行故意重名），只是不再当主键
+        self.assertEqual(parsed["records"][0]["fields"]["number"], "XP-01")
+        self.assertEqual(parsed["records"][0]["fields"]["number"],
+                         parsed["records"][1]["fields"]["number"])
+
+    def test_duplicate_unique_id_is_rejected_on_upload(self):
+        """唯一列重复必须在上传时就炸掉并带行号：否则覆盖会把两条并成一条。"""
+        blob = workbook_with_unique_column(
+            param_rows=[["唯一ID列", "调查编号", "列名", "小班号", "", ""]],
+            duplicate_uids=True,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "重复唯一列.xlsx"
+            path.write_bytes(blob)
+            with self.assertRaises(WorkbookError) as ctx:
+                parse_workbook(path)
+        message = str(ctx.exception)
+        self.assertIn("唯一ID列「调查编号」在表内重复", message)
+        self.assertIn("U0001（第5、6行）", message)
+        self.assertIn("程序参数", message)          # 报错要告诉人怎么改
+
+    def test_worksheet_without_number_header_uses_unique_column(self):
+        """表里没有「小班号」列时：参数指了唯一ID列才收，并由它顶替显示/导出键。"""
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "无小班号.xlsx"
+            path.write_bytes(workbook_with_renamed_number("调查编号", with_param=False))
+            with self.assertRaises(WorkbookError) as ctx:
+                parse_workbook(path)
+            self.assertIn("未找到“小班号”表头", str(ctx.exception))
+            path.write_bytes(workbook_with_renamed_number("调查编号"))
+            parsed = parse_workbook(path)
+        self.assertEqual(parsed["id_column"], "调查编号")
+        self.assertEqual(parsed["records"][0]["fields"]["number"], "XP-01")
+
+    def test_repeated_numbers_are_rejected_without_unique_column(self):
+        """没配「唯一ID列」时按小班号查重：重名表拒收，而不是悄悄并成一条。"""
+        blob = workbook_with_unique_column(duplicate_numbers=True)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "重名小班.xlsx"
+            path.write_bytes(blob)
+            with self.assertRaises(WorkbookError) as ctx:
+                parse_workbook(path)
+        self.assertIn("唯一ID列「小班号」在表内重复", str(ctx.exception))
 
     def test_param_sheet_fixed_survey_species_skips_composition(self):
         """v1.6：参数「调查树种」非空 → 调查页固定这几种，不再按树种组成拆分。
@@ -1078,6 +1230,62 @@ class ApiTests(unittest.TestCase):
         after = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
         self.assertEqual(after["plots"][0]["plot_no"], "7")   # 覆盖前改的样地号被保住
         self.assertEqual(after["plots"][0]["survey"]["trees"]["云南松"]["6"]["count"], 3)
+
+    def test_update_merges_by_configured_unique_column(self):
+        """v1.8.8：小班号重名的总表按「唯一ID列」=调查编号对齐，仍能匹配到 684 个小班。"""
+        blob = workbook_with_unique_column(
+            param_rows=[["唯一ID列", "调查编号", "列名", "小班号", "", ""]],
+            duplicate_numbers=True, name="唯一列.xlsx",
+        )
+        project = self.upload("唯一列.xlsx", blob)
+        self.assertEqual(project["params"]["唯一ID列"], "调查编号")
+        preview = self.client.post(
+            f"/admin/api/projects/{project['id']}/update?dry=1",
+            data={"file": (io.BytesIO(blob), "唯一列.xlsx")},
+            content_type="multipart/form-data",
+        ).get_json()["preview"]
+        self.assertEqual(preview["id_column"], "调查编号")
+        self.assertEqual(preview["matched"], 684)
+        self.assertEqual(preview["added"], 0)
+        # 换列不留痕就会让人以为「匹配 0」，所以新增示例要用唯一列的值
+        self.assertEqual(preview["kept_numbers"], [])
+
+    def test_uid_is_exposed_for_list_and_detail(self):
+        """v1.8.9：列表行带 uid（=「唯一ID列」原文），详情页标题也用它；小班号本身不动。
+
+        列表首列由前端按 uid 排在最前，后端只保证「取谁、取不到退什么」这两个口径。
+        """
+        blob = workbook_with_unique_column(
+            param_rows=[["唯一ID列", "调查编号", "列名", "小班号", "", ""]],
+            duplicate_numbers=True, name="唯一列.xlsx",
+        )
+        project = self.upload("唯一列.xlsx", blob)
+        rows = self.client.get(f"/api/projects/{project['id']}").get_json()["subcompartments"]
+        self.assertEqual(rows[0]["uid"], "U0001")
+        self.assertEqual(rows[1]["uid"], "U0002")
+        # 小班号是真重名的那一对，uid 仍然各不相同 —— 这就是列表首列要显示 uid 的原因
+        self.assertEqual(rows[0]["fields"]["number"], rows[1]["fields"]["number"])
+        self.assertNotEqual(rows[0]["uid"], rows[1]["uid"])
+
+        detail = self.client.get(f"/api/subcompartments/{rows[0]['id']}").get_json()
+        self.assertEqual(detail["uid"], "U0001")
+        self.assertEqual(detail["data"]["调查编号"], "U0001")
+        self.assertEqual(detail["fields"]["number"], rows[0]["fields"]["number"])
+
+        # 没配「唯一ID列」的老项目：uid 退到小班号，界面与 v1.8.8 一致
+        old = self.client.get(f"/api/projects/{self.project['id']}").get_json()["subcompartments"]
+        self.assertEqual(old[0]["uid"], str(old[0]["fields"]["number"]))
+
+    def test_weixin_template_uploads_and_exposes_forest_compartment(self):
+        """v1.8.10：威信上线版模板（142 小班 / FID 主键 / {{林班号}} / 水印林班）可上传。"""
+        project = self.upload(WEIXIN.name, WEIXIN.read_bytes())
+        rows = self.client.get(f"/api/projects/{project['id']}").get_json()["subcompartments"]
+        self.assertEqual(len(rows), 142)
+        self.assertEqual(rows[0]["uid"], "1")
+        detail = self.client.get(f"/api/subcompartments/{rows[0]['id']}").get_json()
+        self.assertEqual(detail["fields"]["compartment"], 22)
+        self.assertEqual(detail["params"]["水印内容"], ["项目名称", "林班", "小班", "时间", "坐标"])
+        self.assertEqual(detail["params"]["目录"], "{{项目名称}}/{{林班号}}_{{小班号}}")
 
     # ── 多块样地（v1.4）────────────────────────────────────
     def test_multiple_plots_are_independent(self):

@@ -24,6 +24,12 @@ const COLUMNS = [
   { header: '调查状态', label: '调查状态', field: 'status' },
 ];
 
+/** 参数「唯一ID列」（v1.8.9）。没配/就是小班号时返回空串 —— 列表与详情保持原样。 */
+function idColumnLabel(params) {
+  const label = String(params?.['唯一ID列'] || '').trim();
+  return label && label !== '小班号' ? label : '';
+}
+
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, (char) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -186,22 +192,36 @@ function matchingRows() {
     if (state.filters.section && row.fields.section !== state.filters.section) return false;
     if (state.filters.township && row.fields.township !== state.filters.township) return false;
     if (state.filters.village && row.fields.village !== state.filters.village) return false;
-    if (query && !String(row.fields.number || '').toLowerCase().includes(query)) return false;
+    if (query
+      && !String(row.fields.number || '').toLowerCase().includes(query)
+      && !String(row.uid || '').toLowerCase().includes(query)) return false;
     return true;
   });
 }
 
+/** 列表列 = 「唯一ID列」打头（有配置时）+ 常规列，再按「不显示列」筛。 */
+function listColumns() {
+  const label = idColumnLabel(state.project?.params);
+  const all = label
+    ? [{ header: label, label, field: 'uid', primary: true }, ...COLUMNS]
+    : COLUMNS;
+  return all.filter(canSee);
+}
+
 function renderSubcompartments() {
   const rows = matchingRows();
-  const columns = COLUMNS.filter(canSee);
+  const columns = listColumns();
+  const idLabel = idColumnLabel(state.project?.params);
+  $('#filterNumber').placeholder = idLabel ? `输入${idLabel}或小班号模糊搜索` : '输入小班号模糊搜索';
   $('#filterCount').textContent = `匹配 ${rows.length} / ${state.project.subcompartments.length} 个小班`;
   $('#emptySubcompartments').classList.toggle('hidden', rows.length > 0);
-  $('#subcompartmentHead').innerHTML = `<tr>${columns.map((column) => `<th>${escapeHtml(column.label)}</th>`).join('')}</tr>`;
+  $('#subcompartmentHead').innerHTML = `<tr>${columns.map((column) => `<th${column.primary ? ' class="primary-col"' : ''}>${escapeHtml(column.label)}</th>`).join('')}</tr>`;
   $('#subcompartmentRows').innerHTML = rows.map((row) => {
     const fields = row.fields;
     const cells = columns.map((column) => {
-      if (column.field === 'number') {
-        return `<td><button class="sub-link" type="button" data-sub-id="${row.id}">${escapeHtml(fields.number)}</button></td>`;
+      if (column.field === 'number' || column.primary) {
+        const value = column.primary ? row.uid : fields.number;
+        return `<td${column.primary ? ' class="primary-col"' : ''}><button class="sub-link" type="button" data-sub-id="${row.id}">${escapeHtml(value)}</button></td>`;
       }
       if (column.field === 'plots') {
         // 样地号直接可点：点哪块进哪块，＋ 就地新增，不用先进详情页
@@ -390,8 +410,14 @@ function renderDetail() {
   const detail = state.detail;
   const plot = currentPlot();
   const fields = detail.fields;
-  $('#subcompartmentTitle').textContent = fields.number;
-  $('#subcompartmentMeta').textContent = [fields.section, fields.township, fields.village, `小班面积 ${fields.area ?? '—'} 亩`].filter(Boolean).join(' · ');
+  // 标题显示「唯一ID列」原文（v1.8.9）；小班号挪到副标题，别丢了外业认得的号
+  const idLabel = idColumnLabel(detail.params);
+  $('#subcompartmentTitle').textContent = (idLabel && detail.uid) || fields.number;
+  $('#subcompartmentMeta').textContent = [
+    idLabel ? `小班号 ${fields.number}` : null,
+    fields.section, fields.township, fields.village,
+    `小班面积 ${fields.area ?? '—'} 亩`,
+  ].filter(Boolean).join(' · ');
   renderPlotBar();
   $('#plotNumber').value = plot?.plot_no || '';
   renderSurveyTable();
@@ -416,6 +442,7 @@ function applyParamsToDetail() {
   $('#toolsGrid').classList.toggle('single', !hasPhoto || !hasTrack);
   if (hasPhoto) {
     const ctx = PhotoTpl.context(params, {
+      compartment: state.detail?.fields?.compartment,
       number: state.detail?.fields?.number,
       plotNo: plot?.plot_no,
     });
@@ -881,7 +908,7 @@ async function imageSource(file) {
 }
 
 /* 水印版式对齐 supervision：半透明白底块 + 实心黑字（省比特，同质量下体积更小、字更清楚）。
-   水印内容由参数「水印内容」逐行开关、由 photo_tpl.js 统一生成（项目名 → 小班/样地 → 说明 → 时间 → 坐标）。
+   水印内容由参数「水印内容」逐行开关、由 photo_tpl.js 统一生成（项目名 → 林班 → 小班/样地 → 说明 → 时间 → 坐标）。
    时间优先用原片 EXIF 的拍摄时刻，坐标同理；都没有才退回浏览器定位与当前时间。 */
 async function compressPhoto(file, ctx, coordinates) {
   const params = state.detail?.params || {};
@@ -1086,6 +1113,7 @@ async function handlePhoto(file) {
       ? `${meta.lat.toFixed(5)}, ${meta.lng.toFixed(5)}`
       : await currentCoordinates();
     const ctx = PhotoTpl.context(params, {
+      compartment: state.detail.fields.compartment,
       number: state.detail.fields.number,
       plotNo: plot.plot_no,
     }, meta && meta.takenAt ? meta.takenAt : new Date());

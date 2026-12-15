@@ -203,8 +203,10 @@ function openUpdate(projectId) {
 }
 
 function previewHtml(preview) {
+  // 对齐口径由服务端算：参数「唯一ID列」可能不是小班号，文案必须跟着变（v1.8.8）
+  const idColumn = preview.id_column || '小班号';
   const items = [
-    ['按小班号匹配', preview.matched, '保留调查数据、照片与轨迹'],
+    [`按${idColumn}匹配`, preview.matched, '保留调查数据、照片与轨迹'],
     ['新增小班', preview.added, '追加到列表末尾'],
     ['仅旧表有', preview.kept_old, '不会被删除，仍可在 App 中查看'],
   ];

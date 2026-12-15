@@ -49,6 +49,7 @@ public_params = _pp.public_params
 WorkbookError = _workbook.WorkbookError
 parse_workbook = _workbook.parse_workbook
 survey_species = _workbook.survey_species
+uid_text = _workbook.uid_text
 build_project_workbook = _export.build_project_workbook
 
 # gateway 约定：create_app(prefix='/exp-survey')，DispatcherMiddleware 已剥前缀并设 SCRIPT_NAME，
@@ -110,7 +111,7 @@ MIGRATIONS = (
 # 静态资源版本：每次发版递增，模板把它拼到 ?v= 上。
 # 原因：Capacitor WebView 会把 app.js 缓存到本地，HTML 改了但 JS 还是旧的 →
 # 旧页面继续 POST 已删除的 /api/login，拿到 404 HTML 就报 "is not valid JSON"。
-ASSET_VERSION = "v1.8.7"
+ASSET_VERSION = "v1.8.10"
 
 
 def parse_blob(filename, blob):
@@ -372,12 +373,24 @@ def create_app(prefix="", test_config=None):
             payload["summary"] = calculate_summary(survey, schema, visible or [], area)
         return payload
 
-    def sub_summary(row, plots=()):
+    def sub_summary(row, plots=(), id_column="小班号"):
+        """列表行。uid = 参数「唯一ID列」的原文取值，列表首列/详情标题都显示它（v1.8.9）。
+
+        uid 只做显示与点入，**不改** fields["number"]：照片目录/文件名占位符 {{小班号}}、
+        导出表的小班号列仍按真正的「小班号」走（C27）。
+        """
         label = f"小班 id={row['id']}（源表第 {row['source_row']} 行）"
+        fields = load_json(row["fields_json"], f"{label}的基础数据")
+        uid = ""
+        if id_column and id_column != "小班号":
+            uid = uid_text(load_json(row["data_json"],
+                                     f"{label}的原始行数据", {}).get(id_column))
         return {
             "id": row["id"],
             "source_row": row["source_row"],
-            "fields": load_json(row["fields_json"], f"{label}的基础数据"),
+            "fields": fields,
+            # 老项目（v1.8.8 之前上传）没有 id 列配置，退到小班号，界面与以前一致
+            "uid": uid or uid_text(fields.get("number")),
             "species": load_json(row["species_json"], f"{label}的树种组成"),
             "has_survey": any(plot["has_survey"] for plot in plots),
             "plots": [{
@@ -459,13 +472,18 @@ def create_app(prefix="", test_config=None):
         if visible != candidates:
             plots = [plot_json(plot, schema, visible, candidates, area) for plot in plot_rows]
         first = plots[0]
+        data = load_json(row["data_json"], f"{label}的原始行数据")
+        fields = load_json(row["fields_json"], f"{label}的基础数据")
+        # 详情页标题用「唯一ID列」原文（v1.8.9）；没配就退回小班号，与列表首列同一口径
+        id_column = params_of(row).get("唯一ID列") or "小班号"
         return {
             "id": row["id"],
             "project_id": row["project_id"],
             "project_filename": row["project_filename"],
             "source_row": row["source_row"],
-            "data": load_json(row["data_json"], f"{label}的原始行数据"),
-            "fields": load_json(row["fields_json"], f"{label}的基础数据"),
+            "data": data,
+            "fields": fields,
+            "uid": uid_text(data.get(id_column)) or uid_text(fields.get("number")),
             "species": species,
             # v1.7 固定 3 个树种槽位（含 null 空槽）+ 下拉候选（= 参数「调查树种」全集）
             "slots": slots,
@@ -577,7 +595,9 @@ def create_app(prefix="", test_config=None):
                     f"样地 id={plot['id']}（{plot['plot_no']} 号）的调查数据", {})),
             })
         result = project_json(project)
-        result["subcompartments"] = [sub_summary(row, grouped.get(row["id"], [])) for row in rows]
+        id_column = params_of(project).get("唯一ID列") or "小班号"
+        result["subcompartments"] = [sub_summary(row, grouped.get(row["id"], []), id_column)
+                                     for row in rows]
         return jsonify(result)
 
     @bp.get("/api/projects/<project_id>/export.xlsx")
@@ -1128,69 +1148,93 @@ def create_app(prefix="", test_config=None):
         row = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
         return jsonify(ok=True, project=project_json(row))
 
-    def numbers_of(records):
-        return [str(record["fields"].get("number") or "").strip() for record in records]
+    # ── 唯一ID列（v1.8.8）：覆盖更新的主键 ───────────────────
+    def id_column_of(params):
+        """参数「唯一ID列」→ 表头写法（去空白），默认小班号。"""
+        value = str((params or {}).get("唯一ID列") or "").strip()
+        return value.replace(" ", "") or "小班号"
+
+    def uid_of_record(record, column):
+        """一条新记录的覆盖主键：先取配置列，取不到退回小班号（老表没有那列也不至于全算新增）。"""
+        return (uid_text((record.get("data") or {}).get(column))
+                or uid_text((record.get("fields") or {}).get("number")))
+
+    def old_uid_index(project, columns):
+        """库里已有行按唯一ID建索引：{uid: row}。
+
+        列按「本次上传的配置 → 库里存的旧配置 → 小班号」依次尝试：改过参数表但还没覆盖过
+        的项目，旧行里没有新列的值，退到旧列才认得出是同一个小班。
+        """
+        wanted = []
+        for column in list(columns) + [id_column_of(params_of(project))]:
+            if column and column not in wanted:
+                wanted.append(column)
+        rows = get_db().execute(
+            "SELECT * FROM subcompartments WHERE project_id=? ORDER BY source_row",
+            (project["id"],)
+        ).fetchall()
+        index = {}
+        for row in rows:
+            label = f"小班 id={row['id']}（源表第 {row['source_row']} 行）"
+            data = load_json(row["data_json"], f"{label}的原始行数据")
+            fields = load_json(row["fields_json"], f"{label}的基础数据")
+            uid = ""
+            for column in wanted:
+                uid = uid_text(data.get(column))
+                if uid:
+                    break
+            uid = uid or uid_text(fields.get("number"))
+            if uid:
+                index.setdefault(uid, row)
+        return rows, index
 
     def merge_preview(project, parsed):
-        """按小班号对齐：匹配上的更新基础数据、保留调查/轨迹/照片；新行追加；旧行不删。"""
-        numbers = numbers_of(parsed["records"])
-        empty = [index + 1 for index, number in enumerate(numbers) if not number]
+        """按「唯一ID列」对齐：匹配上的更新基础数据、保留调查/轨迹/照片；新行追加；旧行不删。"""
+        column = id_column_of(parsed["params"])
+        uids = [uid_of_record(record, column) for record in parsed["records"]]
+        empty = [index + 1 for index, uid in enumerate(uids) if not uid]
         if empty:
-            raise WorkbookError(f"新 Excel 第 {empty[0]} 条记录小班号为空")
+            raise WorkbookError(f"新 Excel 第 {empty[0]} 条记录「{column}」为空")
         seen = set()
         duplicates = []
-        for number in numbers:
-            if number in seen and number not in duplicates:
-                duplicates.append(number)
-            seen.add(number)
+        for uid in uids:
+            if uid in seen and uid not in duplicates:
+                duplicates.append(uid)
+            seen.add(uid)
         if duplicates:
-            raise WorkbookError(f"新 Excel 小班号重复：{'、'.join(duplicates[:5])}")
+            raise WorkbookError(f"新 Excel「{column}」重复：{'、'.join(duplicates[:5])}")
 
-        db = get_db()
-        old_rows = db.execute(
-            "SELECT * FROM subcompartments WHERE project_id=? ORDER BY source_row", (project["id"],)
-        ).fetchall()
-        old_numbers = {
-            str(load_json(row["fields_json"],
-                          f"小班 id={row['id']}（源表第 {row['source_row']} 行）的基础数据"
-                          ).get("number") or "").strip()
-            for row in old_rows
-        }
-        new_set = set(numbers)
-        matched = [number for number in numbers if number in old_numbers]
-        added = [number for number in numbers if number not in old_numbers]
-        kept = [number for number in old_numbers if number not in new_set]
+        old_rows, old_index = old_uid_index(project, [column])
+        new_set = set(uids)
+        matched = [uid for uid in uids if uid in old_index]
+        added = [uid for uid in uids if uid not in old_index]
+        kept = [uid for uid in old_index if uid not in new_set]
         return {
+            # 前端口径文案用它：「按 XX 匹配」，参数换过列时要让人看得见（v1.8.8）
+            "id_column": column,
             "matched": len(matched),
             "added": len(added),
             "kept_old": len(kept),
             "old_total": len(old_rows),
-            "new_total": len(numbers),
+            "new_total": len(uids),
             "added_numbers": added[:10],
             "kept_numbers": sorted(kept)[:10],
         }
 
     def apply_merge(project, parsed, filename, stored_name):
         db = get_db()
-        old_rows = db.execute(
-            "SELECT * FROM subcompartments WHERE project_id=? ORDER BY source_row", (project["id"],)
-        ).fetchall()
-        old_numbers = {
-            str(load_json(row["fields_json"],
-                          f"小班 id={row['id']}（源表第 {row['source_row']} 行）的基础数据"
-                          ).get("number") or "").strip(): row
-            for row in old_rows
-        }
+        column = id_column_of(parsed["params"])
+        old_rows, old_index = old_uid_index(project, [column])
         next_row = max([row["source_row"] for row in old_rows], default=0)
         with db:
             for record in parsed["records"]:
-                number = str(record["fields"].get("number") or "").strip()
+                uid = uid_of_record(record, column)
                 payload = (
                     json.dumps(record["data"], ensure_ascii=False),
                     json.dumps(record["fields"], ensure_ascii=False),
                     json.dumps(record["species"], ensure_ascii=False),
                 )
-                old = old_numbers.get(number)
+                old = old_index.get(uid)
                 if old is not None:
                     # 就地更新：id 不变 → 照片外键、调查数据、轨迹全部保住
                     db.execute(

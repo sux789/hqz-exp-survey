@@ -17,8 +17,17 @@ v1.5 起新增四个 key —— 照片不再上传服务器，改为写入手机
 - 目录（模板）：相册子目录 Pictures/{目录}/，默认 `{{项目名称}}/{{小班号}}`
 - 相片文件名（模板）：不含扩展名，默认 `{{项目名称}}_{{小班号}}_样地{{样地号}}_{{时间}}`
 
-模板占位符只有五个：{{项目名称}} {{说明}} {{小班号}} {{样地号}} {{时间}}（时间=YYYYMMDD_HHMMSS），
+模板占位符六个：{{项目名称}} {{说明}} {{林班号}} {{小班号}} {{样地号}} {{时间}}（时间=YYYYMMDD_HHMMSS），
 **未知占位符一律报错**——写错的占位符会静默变空，文件名只剩时间戳，事后无法按小班追溯。
+v1.8.10：新增 {{林班号}} 占位符与水印项「林班」（排在「小班」前一行，缺值不占行）。
+
+v1.8.8 起新增一个 key：
+- 唯一ID列（列名）：上传时检查、覆盖更新时用来判定「同一个小班」的列，默认「小班号」；
+  必须是基础数据表头。总表里小班号跨村/跨年重复时，换成真正唯一的列（如调查编号），
+  否则覆盖会把两条不同的小班并成一条（调查数据、照片跟着串）。
+
+列名型 key（唯一ID列）按表头**去空白后全等**匹配：写「调查 编号」等同于「调查编号」，
+但不认近似名——写错列名只会让覆盖匹配数莫名变 0，所以这里带行号报错。
 
 sheet 名不参与「第一个 sheet 是基础数据」的判定：基础数据永远取第一个 sheet（C12），
 若用户把「程序参数」放到了第一位，这里会给出可读的报错而不是让小班解析莫名失败。
@@ -33,8 +42,8 @@ HEADER = ("key", "value", "类型", "默认值", "说明", "示例")
 FULLWIDTH = {"；": ";", "｜": "|", "，": ","}
 
 FEATURES = ("拍照", "视频", "轨迹", "打卡")
-WATERMARKS = ("项目名称", "小班", "时间", "坐标")
-TEMPLATE_VARS = ("项目名称", "说明", "小班号", "样地号", "时间")
+WATERMARKS = ("项目名称", "林班", "小班", "时间", "坐标")
+TEMPLATE_VARS = ("项目名称", "说明", "林班号", "小班号", "样地号", "时间")
 TEXT_LIMITS = {"项目名称": 40, "说明": 80}
 
 # 样地表没有材积公式的树种、又没在「树种公式代用」里写明时，默认借这个树种的公式（v1.8.5）。
@@ -55,7 +64,7 @@ KEYS = {
              "照片在本机相册的子目录：Pictures/{目录}/；用半角 / 分层"),
     "相片文件名": ("模板", None, "{{项目名称}}_{{小班号}}_样地{{样地号}}_{{时间}}",
                    "照片文件名（不含扩展名）；{{时间}}=YYYYMMDD_HHMMSS"),
-    "水印内容": ("列表", WATERMARKS, "项目名称;小班;时间;坐标",
+    "水印内容": ("列表", WATERMARKS, "项目名称;林班;小班;时间;坐标",
                  "照片水印逐行内容；去掉「坐标」即不写定位"),
     "压缩最长边": ("数值", (320, 4096), 1440,
                    "照片压缩后最长边像素，仅影响新拍照片"),
@@ -63,6 +72,9 @@ KEYS = {
                  "JPEG 质量 0.3-1.0，越小文件越小"),
     "不显示列": ("列表", None, "",
                  "小班列表要隐藏的列名，必须是基础数据表头"),
+    "唯一ID列": ("列名", None, "小班号",
+                 "上传检查与覆盖更新的唯一标识列，必须是基础数据表头；"
+                 "默认小班号，整表不唯一时改成真正唯一的列（如调查编号）"),
     "调查树种": ("树种", None, "",
                  "调查页固定显示的树种；留空按「树种组成」拆分。多个用空格或顿号隔开；"
                  "列序按作业后蓄积降序，无数据按树种组成/本顺序"),
@@ -218,6 +230,42 @@ def _list_items(key, value, row_no, headers):
                 f"现有表头：{'、'.join(sorted(headers))}"
             )
     return items
+
+
+def _column_param(key, value, row_no, headers):
+    """列名型 key（唯一ID列）：必须是基础数据表的表头（去空白后全等）。
+
+    为什么在这里就拦：写错列名不会报错、只会让覆盖匹配数变成 0，现场看到的是
+    「匹配 0、新增 684」——看起来像换了张表，查不出是配置写错了。带行号报错能省半天。
+    取值本身是否唯一不在这里判（要看行数据），由 workbook.parse_base_rows 带到 Excel 行号报。
+    """
+    text = normalize_name(value)
+    if not text:
+        raise ParamError(
+            f"程序参数第{row_no}行 key「{key}」：不能为空；默认「小班号」，"
+            f"整表不唯一时改成真正唯一的列名（如调查编号）"
+        )
+    if text not in headers:
+        raise ParamError(
+            f"程序参数第{row_no}行 key「{key}」：{_text(value)!r} 不在基础数据表头中；"
+            f"现有表头：{'、'.join(sorted(headers))}"
+        )
+    return text
+
+
+def peek_param_value(wb, key):
+    """解析表头之前只读地取某个 key 的原文（「唯一ID列」专用，v1.8.8）。
+
+    唯一ID列可能不是「小班号」，连表头都得靠它定位，所以必须先拿到列名再找表头。
+    这里**不做任何校验**：非法值仍由 parse_program_params 带行号报错，一条配置只报一次。
+    """
+    ws = find_param_sheet(wb)
+    if ws is None:
+        return ""
+    for row_no in range(1, ws.max_row + 1):
+        if _text(ws.cell(row_no, 1).value) == key:
+            return _text(ws.cell(row_no, 2).value)
+    return ""
 
 
 def _species_items(key, value, row_no, choices=None, fallback=None):
@@ -383,6 +431,9 @@ def parse_program_params(wb, base_headers, species_choices=None):
             continue
         if kind == "列表":
             values[key] = _list_items(key, value, row_no, headers)
+            continue
+        if kind == "列名":
+            values[key] = _column_param(key, value, row_no, headers)
             continue
         if kind == "文本":
             values[key] = _text_param(key, value, row_no)
