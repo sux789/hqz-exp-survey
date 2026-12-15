@@ -58,6 +58,21 @@
 
     <section class="admin-card">
       <div class="card-heading">
+        <div><h2>操作日志</h2>
+          <p>记录每位用户的调查录入、槽位/样地改动、轨迹、导出与上传/覆盖/隐藏；离线回放会同时标出发生时间与设备。</p></div>
+        <button id="refreshLogs" class="button secondary small" type="button">刷新日志</button>
+      </div>
+      <div class="table-scroll">
+        <table class="data-table audit-table">
+          <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th><th>详情</th></tr></thead>
+          <tbody id="auditRows"></tbody>
+        </table>
+      </div>
+      <div id="emptyLogs" class="empty-state hidden">暂无操作日志。</div>
+    </section>
+
+    <section class="admin-card">
+      <div class="card-heading">
         <div><h2>账号与权限</h2>
           <p>本应用使用森林门户统一账号，账号、密码、启用与过期都在门户后台维护，这里不再单独建号。</p></div>
       </div>

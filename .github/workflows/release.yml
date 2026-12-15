@@ -28,6 +28,16 @@ jobs:
         with:
           node-version: '22'
 
+      - name: 离线逻辑自检（node 直跑，无依赖）
+        run: |
+          node --check static/app.js
+          node --check static/repo.js
+          node tests/test_offline_core.js
+          node tests/test_repo.js
+
+      - name: 构建离线页面（www 静态资源）
+        run: python3 tools/build_www.py
+
       - name: 安装依赖并同步 Capacitor
         run: |
           npm install --no-fund --no-audit
@@ -66,7 +76,7 @@ jobs:
             抚育调查 App（Android 安装包）
 
             - 版本：${{ github.ref_name }}
-            - 安装后打开即加载线上最新页面（远程 URL 壳，网页更新无需重装）
+            - 内置离线页面：登录后无网络也能查看与录入，联网后自动同步；操作日志按人记录
             - appId：top.bibook.expsurvey
           # 只传签名包；assembleRelease 在配置 signingConfig 后仍会留一份
           # app-release-unsigned.apk，通配符会把它一起传上去误导用户

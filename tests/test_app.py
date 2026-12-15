@@ -1634,3 +1634,335 @@ class ExifTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OfflineSyncTests(unittest.TestCase):
+    """v1.9 离线同步：revision / 幂等 / 409 冲突 / snapshot / 操作日志。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        forest_db = root / "forest_web.db"
+        make_forest_db(forest_db, [
+            (1, "admin", "管理员甲", 1, 1, None),
+            (2, "worker", "调查员", 0, 1, None),
+            (3, "admin2", "管理员乙", 1, 1, None),
+        ])
+        self.app = create_app(test_config={
+            "TESTING": True,
+            "DATABASE": str(root / "test.sqlite3"),
+            "UPLOAD_DIR": str(root / "uploads"),
+            "PHOTO_DIR": str(root / "photos"),
+            "BACKUP_DIR": str(root / "backups"),
+            "SECRET_KEY": "test-secret",
+            "FOREST_DB": str(forest_db),
+            "LOCAL_DEV_USER": "",
+        })
+        self.client = self.app.test_client()
+        self.login(1)
+        response = self.client.post("/admin/api/projects", data={
+            "file": (io.BytesIO(SAMPLE.read_bytes()), SAMPLE.name),
+        }, content_type="multipart/form-data")
+        self.assertEqual(response.status_code, 201, response.get_json())
+        self.project = response.get_json()["project"]
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def login(self, user_id):
+        with self.client.session_transaction() as session:
+            session["user_id"] = user_id
+
+    def logout(self):
+        with self.client.session_transaction() as session:
+            session.clear()
+
+    def detail(self):
+        project = self.client.get(f"/api/projects/{self.project['id']}").get_json()
+        sub_id = project["subcompartments"][0]["id"]
+        return self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+
+    def payload(self):
+        return {
+            "trees": {"云南松": {"6": {"height": 8, "count": 2}},
+                      "其他阔叶": {"6": {"height": 8, "count": 2}}},
+            "cut": {"6": 2},
+        }
+
+    def test_revision_increases_and_detail_carries_it(self):
+        detail = self.detail()
+        sub_id, plot = detail["id"], detail["plots"][0]
+        self.assertGreaterEqual(detail["revision"], 1)
+        self.assertEqual(plot["revision"], 1)
+        self.assertEqual(detail["slot_species"][0]["name"], "云南松")
+        response = self.client.put(f"/api/subcompartments/{sub_id}/plots/{plot['id']}/survey",
+                                   json=self.payload())
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertEqual(body["revision"], 2)
+        again = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        self.assertGreater(again["revision"], detail["revision"])
+        self.assertEqual(again["plots"][0]["revision"], 2)
+        snap = self.client.get(f"/api/projects/{self.project['id']}/snapshot").get_json()
+        self.assertGreaterEqual(snap["revision"], 1)
+        self.assertEqual(snap["schema"]["area_factor"], 15)
+        self.assertEqual(len(snap["details"]), self.project["subcompartment_count"])
+        self.assertNotIn("schema", snap["details"][0])
+        self.assertNotIn("params", snap["details"][0])
+        self.assertIn("slot_species", snap["details"][0])
+        # 旧页面兼容字段与 plots[0] 重复，离线端不读，整包里去掉（实测 19MB → 7MB）
+        for key in ("plot", "survey", "summary", "track", "track_distance", "photos"):
+            self.assertNotIn(key, snap["details"][0])
+        self.assertTrue(snap["details"][0]["plots"][0]["survey"]["trees"])
+
+    def test_content_write_keeps_project_revision_and_admin_actions_bump_it(self):
+        detail = self.detail()
+        sub_id, plot = detail["id"], detail["plots"][0]
+        self.client.put(f"/api/subcompartments/{sub_id}/plots/{plot['id']}/survey",
+                        json=self.payload())
+        self.client.put(f"/api/subcompartments/{sub_id}/slots",
+                        json={"slots": ["云南松", "其他阔叶", None]})
+        self.client.post(f"/api/subcompartments/{sub_id}/plots",
+                         json={"plot_no": "9", "client_uuid": "plot-uuid-rev"})
+        manifest = self.client.get("/api/sync/manifest").get_json()["projects"][0]
+        self.assertEqual(manifest["revision"], 1)
+        self.client.post(f"/admin/api/projects/{self.project['id']}/archive",
+                         data={"confirm": self.project["filename"]})
+        self.client.post(f"/admin/api/projects/{self.project['id']}/restore")
+        manifest = self.client.get("/api/sync/manifest").get_json()["projects"][0]
+        self.assertEqual(manifest["revision"], 3)
+
+    def test_photo_upload_bumps_plot_revision_and_archived_project_hides_photos(self):
+        detail = self.detail()
+        sub_id, plot = detail["id"], detail["plots"][0]
+        response = self.client.post(
+            f"/api/subcompartments/{sub_id}/plots/{plot['id']}/photos",
+            data={"file": (io.BytesIO(b"\xff\xd8\xff" + b"0" * 64), "a.jpg"),
+                  "original_size": "1024"},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(response.status_code, 201, response.get_json())
+        photo_id = response.get_json()["photo"]["id"]
+        after = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        self.assertEqual(after["plots"][0]["revision"], plot["revision"] + 1)
+        self.assertEqual(self.client.get(f"/photos/{photo_id}").status_code, 200)
+        self.client.post(f"/admin/api/projects/{self.project['id']}/archive",
+                         data={"confirm": self.project["filename"]})
+        hidden = self.client.get(f"/photos/{photo_id}")
+        self.assertEqual(hidden.status_code, 400)
+        self.assertIn("照片不存在", hidden.get_json()["error"])
+
+    def test_replay_is_scoped_to_action_and_existing_resource(self):
+        detail = self.detail()
+        sub_id, plot = detail["id"], detail["plots"][0]
+        headers = {"X-Client-Mutation-Id": "mut-scope-1"}
+        first = self.client.put(f"/api/subcompartments/{sub_id}/plots/{plot['id']}/survey",
+                                json=self.payload(), headers=headers)
+        self.assertEqual(first.status_code, 200)
+        # 同一个 mutation_id 换接口：不能拿上一次的响应当结果，这次必须真的执行
+        slots = self.client.put(f"/api/subcompartments/{sub_id}/slots",
+                                json={"slots": ["其他阔叶", "云南松", None]}, headers=headers)
+        self.assertEqual(slots.status_code, 200, slots.get_json())
+        self.assertEqual(slots.get_json()["slots"], ["其他阔叶", "云南松", None])
+        self.assertGreater(slots.get_json()["sub_revision"], detail["revision"])
+        # 同一个 mutation_id 换资源：目标不存在就是报错，不能回放别的样地的结果
+        missing = self.client.put(
+            f"/api/subcompartments/{sub_id}/plots/{plot['id'] + 999}/survey",
+            json=self.payload(), headers=headers,
+        )
+        self.assertEqual(missing.status_code, 400)
+        self.assertIn("样地不存在", missing.get_json()["error"])
+
+    def test_mutation_cache_drops_big_payload_and_expires_old_rows(self):
+        blob = workbook_with_params([["功能", "拍照;轨迹", "列表", "拍照", "打开轨迹", ""]])
+        uploaded = self.client.post("/admin/api/projects", data={
+            "file": (io.BytesIO(blob), "含轨迹.xlsx"),
+        }, content_type="multipart/form-data")
+        self.assertEqual(uploaded.status_code, 201, uploaded.get_json())
+        project = self.client.get(
+            f"/api/projects/{uploaded.get_json()['project']['id']}").get_json()
+        sub_id = project["subcompartments"][0]["id"]
+        plot = self.client.get(f"/api/subcompartments/{sub_id}").get_json()["plots"][0]
+        points = [{"lat": 27.1 + index * 0.0001, "lng": 105.1, "timestamp": 1000 + index}
+                  for index in range(400)]
+        response = self.client.put(f"/api/subcompartments/{sub_id}/plots/{plot['id']}/track",
+                                   json={"points": points},
+                                   headers={"X-Client-Mutation-Id": "mut-track-big"})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(len(response.get_json()["points"]), 400)
+        db = sqlite3.connect(self.app.config["DATABASE"])
+        db.row_factory = sqlite3.Row
+        try:
+            row = db.execute(
+                "SELECT response_json FROM client_mutations WHERE mutation_id = ?",
+                ("mut-track-big",),
+            ).fetchone()
+            cached = json.loads(row["response_json"])
+            self.assertNotIn("points", cached)
+            self.assertTrue(cached["truncated"])
+            self.assertEqual(cached["revision"], plot["revision"] + 1)
+            db.execute(
+                "INSERT INTO client_mutations (mutation_id, actor, action, status,"
+                " response_json, created_at) VALUES (?,?,?,?,?,?)",
+                ("mut-old", "admin", "survey.save", 200, "{}", "2020-01-01T00:00:00+00:00"),
+            )
+            db.commit()
+        finally:
+            db.close()
+        create_app(test_config={
+            "TESTING": True,
+            "DATABASE": self.app.config["DATABASE"],
+            "UPLOAD_DIR": self.app.config["UPLOAD_DIR"],
+            "PHOTO_DIR": self.app.config["PHOTO_DIR"],
+            "BACKUP_DIR": self.app.config["BACKUP_DIR"],
+            "SECRET_KEY": "test-secret",
+            "FOREST_DB": self.app.config["FOREST_DB"],
+            "LOCAL_DEV_USER": "",
+        })
+        db = sqlite3.connect(self.app.config["DATABASE"])
+        try:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM client_mutations WHERE mutation_id = 'mut-old'").fetchone())
+            self.assertIsNotNone(db.execute(
+                "SELECT 1 FROM client_mutations WHERE mutation_id = 'mut-track-big'").fetchone())
+        finally:
+            db.close()
+
+    def test_conflict_409_keeps_server_data_and_returns_it(self):
+        detail = self.detail()
+        sub_id, plot = detail["id"], detail["plots"][0]
+        base = plot["revision"]
+        first = self.client.put(
+            f"/api/subcompartments/{sub_id}/plots/{plot['id']}/survey", json=self.payload(),
+            headers={"X-Base-Revision": str(base), "X-Client-Mutation-Id": "m-first"},
+        )
+        self.assertEqual(first.status_code, 200, first.get_json())
+        newer = self.payload()
+        newer["trees"]["云南松"]["6"]["count"] = 5
+        stale = self.client.put(
+            f"/api/subcompartments/{sub_id}/plots/{plot['id']}/survey", json=newer,
+            headers={"X-Base-Revision": str(base), "X-Client-Mutation-Id": "m-stale"},
+        )
+        self.assertEqual(stale.status_code, 409)
+        body = stale.get_json()
+        self.assertTrue(body["conflict"])
+        self.assertEqual(body["revision"], base + 1)
+        self.assertEqual(body["sub_revision"], detail["revision"] + 1)
+        # 内容写入不抬项目结构版本：项目版本只在管理员改结构时 +1，
+        # 否则任何人的一次保存都会让所有设备下次打开项目时重下整包
+        self.assertEqual(body["project_revision"], 1)
+        self.assertEqual(body["server"]["survey"]["trees"]["云南松"]["6"]["count"], 2)
+        # 409 不改库：仍是第一次保存的值
+        saved = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        self.assertEqual(saved["plots"][0]["survey"]["trees"]["云南松"]["6"]["count"], 2)
+
+    def test_slots_conflict_returns_current_detail(self):
+        detail = self.detail()
+        sub_id = detail["id"]
+        base = detail["revision"]
+        slots = ["云南松", "其他阔叶", None]
+        first = self.client.put(f"/api/subcompartments/{sub_id}/slots", json={"slots": slots},
+                                headers={"X-Base-Revision": str(base)})
+        self.assertEqual(first.status_code, 200, first.get_json())
+        stale = self.client.put(f"/api/subcompartments/{sub_id}/slots",
+                                json={"slots": [None, "其他阔叶", None]},
+                                headers={"X-Base-Revision": str(base)})
+        self.assertEqual(stale.status_code, 409)
+        body = stale.get_json()
+        self.assertEqual(body["server"]["slots"], slots)
+        self.assertEqual(body["revision"], base + 1)
+
+    def test_same_mutation_id_replays_without_bumping_or_duplicate_audit(self):
+        detail = self.detail()
+        sub_id, plot = detail["id"], detail["plots"][0]
+        headers = {
+            "X-Base-Revision": str(plot["revision"]),
+            "X-Client-Mutation-Id": "mut-survey-1",
+            "X-Client-At": "2026-12-15T02:00:00.000Z",
+            "X-Client-Offline": "1",
+            "X-Device-Id": "dev-test-1",
+        }
+        first = self.client.put(f"/api/subcompartments/{sub_id}/plots/{plot['id']}/survey",
+                                json=self.payload(), headers=headers)
+        self.assertEqual(first.status_code, 200)
+        replay = self.client.put(f"/api/subcompartments/{sub_id}/plots/{plot['id']}/survey",
+                                 json=self.payload(), headers=headers)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.get_json(), first.get_json())
+        saved = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        self.assertEqual(saved["plots"][0]["revision"], plot["revision"] + 1)
+        logs = self.client.get("/admin/api/audit-logs?action=survey.save").get_json()["logs"]
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]["actor"], "admin")
+        self.assertEqual(logs[0]["source"], "offline-replay")
+        self.assertEqual(logs[0]["client_at"], "2026-12-15T02:00:00.000Z")
+        self.assertEqual(logs[0]["device_id"], "dev-test-1")
+        self.assertEqual(logs[0]["client_mutation_id"], "mut-survey-1")
+
+    def test_plot_add_is_idempotent_by_mutation_and_client_uuid(self):
+        detail = self.detail()
+        sub_id = detail["id"]
+        body = {"plot_no": "2", "client_uuid": "plot-uuid-0001"}
+        headers = {"X-Client-Mutation-Id": "mut-add-1", "X-Client-At": "2026-12-15T02:01:00Z"}
+        first = self.client.post(f"/api/subcompartments/{sub_id}/plots", json=body, headers=headers)
+        self.assertEqual(first.status_code, 201, first.get_json())
+        plot_id = first.get_json()["plot"]["id"]
+        replay = self.client.post(f"/api/subcompartments/{sub_id}/plots", json=body, headers=headers)
+        self.assertEqual(replay.status_code, 201)
+        self.assertEqual(replay.get_json(), first.get_json())
+        # 不同 mutation_id 但同一 client_uuid 也返回同一块样地（200 幂等）
+        again = self.client.post(f"/api/subcompartments/{sub_id}/plots", json=body,
+                                 headers={"X-Client-Mutation-Id": "mut-add-2"})
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(again.get_json()["plot"]["id"], plot_id)
+        current = self.client.get(f"/api/subcompartments/{sub_id}").get_json()
+        self.assertEqual(len(current["plots"]), 2)
+        self.assertEqual(current["plots"][-1]["client_uuid"], "plot-uuid-0001")
+
+    def test_snapshot_hides_archived_project(self):
+        self.assertEqual(self.client.get(
+            f"/api/projects/{self.project['id']}/snapshot").status_code, 200)
+        archived = self.client.post(
+            f"/admin/api/projects/{self.project['id']}/archive",
+            data={"confirm": self.project["filename"]},
+        )
+        self.assertEqual(archived.status_code, 200)
+        response = self.client.get(f"/api/projects/{self.project['id']}/snapshot")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("项目不存在", response.get_json()["error"])
+
+    def test_audit_logs_admin_only_and_cover_admin_actions(self):
+        self.client.post(
+            f"/admin/api/projects/{self.project['id']}/archive",
+            data={"confirm": self.project["filename"]},
+        )
+        self.client.post(f"/admin/api/projects/{self.project['id']}/restore")
+        self.login(2)
+        detail = self.detail()
+        sub_id = detail["id"]
+        self.client.put(f"/api/subcompartments/{sub_id}/plots/{detail['plots'][0]['id']}/survey",
+                        json=self.payload())
+        self.client.put(f"/api/subcompartments/{sub_id}/slots",
+                        json={"slots": ["云南松", "其他阔叶", None]})
+        self.login(1)
+        all_logs = self.client.get("/admin/api/audit-logs?limit=100").get_json()["logs"]
+        actions = {(log["actor"], log["action"]) for log in all_logs}
+        self.assertIn(("admin", "project.upload"), actions)
+        self.assertIn(("admin", "project.archive"), actions)
+        self.assertIn(("admin", "project.restore"), actions)
+        self.assertIn(("worker", "survey.save"), actions)
+        self.assertIn(("worker", "slots.save"), actions)
+        worker_logs = self.client.get("/admin/api/audit-logs?actor=worker").get_json()["logs"]
+        self.assertTrue(all(log["actor"] == "worker" for log in worker_logs))
+        self.login(2)
+        forbidden = self.client.get("/admin/api/audit-logs")
+        self.assertEqual(forbidden.status_code, 403)
+
+    def test_mutation_id_with_bad_header_is_rejected(self):
+        detail = self.detail()
+        response = self.client.put(
+            f"/api/subcompartments/{detail['id']}/plots/{detail['plots'][0]['id']}/survey",
+            json=self.payload(), headers={"X-Client-Mutation-Id": "bad id with space!"},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("X-Client-Mutation-Id", response.get_json()["error"])

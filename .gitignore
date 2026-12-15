@@ -32,6 +32,9 @@ tpl/*.bak.*.xlsx
 node_modules/
 
 # Capacitor / Android 构建
+# 离线页面构建产物（tools/build_www.py 生成；CI/本地打 APK 前生成）
+www/static/
+
 android/.gradle/
 android/app/build/
 android/build/

@@ -275,7 +275,52 @@ function bindUpdate() {
   });
 }
 
+// ── 操作日志（v1.9）───────────────────────────────────────
+const ACTION_LABELS = {
+  'survey.save': '调查录入', 'slots.save': '树种槽位', 'track.save': '轨迹保存',
+  'plot.add': '新增样地', 'plot.rename': '改样地号', 'plot.delete': '删除样地',
+  'photo.upload': '上传照片', 'project.upload': '上传项目', 'project.update': '覆盖更新',
+  'project.archive': '隐藏项目', 'project.restore': '恢复项目', 'project.export': '导出 Excel',
+  'project.source': '下载源文件', 'project.snapshot': '下载离线数据',
+};
+
+function auditRow(log) {
+  const offline = log.source === 'offline-replay';
+  const when = formatTime(log.at);
+  const clientAt = offline && log.client_at ? formatTime(log.client_at) : '';
+  const action = ACTION_LABELS[log.action] || log.action;
+  const target = [log.target, log.project_id ? `项目 ${String(log.project_id).slice(0, 8)}` : '']
+    .filter(Boolean).join(' · ');
+  const detail = Object.keys(log.detail || {}).length
+    ? JSON.stringify(log.detail).slice(0, 300) : '—';
+  const meta = [log.sub_id ? `小班 ${log.sub_id}` : '', log.plot_id ? `样地 ${log.plot_id}` : '',
+    log.device_id ? `设备 ${String(log.device_id).slice(0, 12)}` : '',
+    log.client_version || ''].filter(Boolean).join(' · ');
+  return `<tr>
+    <td>${escapeHtml(when)}${clientAt ? `<small>离线发生 ${escapeHtml(clientAt)}</small>` : ''}</td>
+    <td>${escapeHtml(log.actor || '—')}${log.role ? `<small>${escapeHtml(log.role)}</small>` : ''}</td>
+    <td>${escapeHtml(action)}${log.action !== action ? `<small>${escapeHtml(log.action)}</small>` : ''}
+      ${offline ? '<small>离线回放</small>' : ''}</td>
+    <td>${escapeHtml(target || '—')}${meta ? `<small>${escapeHtml(meta)}</small>` : ''}
+      ${log.error ? `<small class="param-warn">${escapeHtml(log.error)}</small>` : ''}</td>
+    <td><div class="audit-detail">${escapeHtml(detail)}</div>
+      ${log.client_mutation_id ? `<small>${escapeHtml(String(log.client_mutation_id).slice(0, 22))}</small>` : ''}</td>
+  </tr>`;
+}
+
+async function loadAuditLogs() {
+  try {
+    const data = await api('/admin/api/audit-logs?limit=100');
+    const logs = data.logs || [];
+    $('#auditRows').innerHTML = logs.map(auditRow).join('');
+    $('#emptyLogs').classList.toggle('hidden', logs.length > 0);
+  } catch (error) {
+    toast(`读取操作日志失败：${error.message}`, true);
+  }
+}
+
 // ── 启动 ──────────────────────────────────────────────────
+$('#refreshLogs').addEventListener('click', loadAuditLogs);
 $('#logoutButton').addEventListener('click', async () => {
   let target = '/forest/logout';
   try {
@@ -298,6 +343,7 @@ async function init() {
     bindNewFile();
     bindUpdate();
     await loadProjects();
+    await loadAuditLogs();
   } catch (error) {
     toast(error.message, true);
   }

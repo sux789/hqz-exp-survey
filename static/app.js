@@ -1,6 +1,8 @@
 const $ = (selector) => document.querySelector(selector);
 const BASE = (document.querySelector('meta[name="exp-base"]')?.content || '').replace(/\/+$/, '');
 const url = (path) => `${BASE}${path.startsWith('/') ? path : `/${path}`}`;
+const Repo = window.Repo;
+const OfflineCore = window.OfflineCore;
 const state = {
   me: null,
   projects: [], project: null, detail: null, plotId: null,
@@ -8,6 +10,9 @@ const state = {
   saveTimer: null, saveRevision: 0, saveInFlight: false, toastTimer: null,
   map: null, polyline: null, markers: [], trackPoints: [], watchId: null, recording: false,
   lastTrackAt: 0, recoverTimer: null,
+  sync: { available: true, online: true, offline: false, syncing: false, pending: 0,
+    conflicts: 0, failed: 0, authBlocked: false, authError: '', lastError: '', lastErrorKind: '' },
+  repoAvailable: true, lastOnline: true,
 };
 
 // 列表列：header 是 Excel 表头原文（用于匹配「不显示列」），label 是界面显示
@@ -57,13 +62,17 @@ async function api(path, options = {}) {
   return payload;
 }
 
-function showLogin(loginUrl) {
+function showLogin(loginUrlFromServer) {
   // 统一账号：登录在森林门户 /forest/login 做，这里只给入口，不再收密码
-  const target = loginUrl || `${BASE}/`;
+  // 离线版（APK 内置页面）走 Repo.loginUrl：登录成功页带 from_app=1，自动跳回本地页面
+  const target = Repo ? Repo.loginUrl(loginUrlFromServer) : (loginUrlFromServer || `${BASE}/`);
   const link = $('#loginLink');
-  if (link) {
-    link.href = target.startsWith('/forest/') ? target : `/forest/login?next=${encodeURIComponent(target)}`;
-  }
+  if (link) link.href = target;
+  // App 里本来就在本机，不需要再给下载地址；浏览器里给出来，野外没信号时只能靠 App
+  const download = $('#appDownload');
+  if (download) download.classList.toggle('hidden', !!(Repo && Repo.isNativePlatform()));
+  const missing = $('#repoMissing');
+  if (missing) missing.classList.toggle('hidden', !!Repo);
   $('#loginMask').classList.remove('hidden');
   $('#currentUser').classList.add('hidden');
   $('#adminLink').classList.add('hidden');
@@ -83,6 +92,10 @@ function updateTopbar() {
   const visible = me.role === 'admin';
   $('#adminLink').classList.toggle('hidden', !visible);
   $('#adminTip').classList.toggle('hidden', !visible);
+  if (visible && Repo && Repo.isBundled()) {
+    // APK 内置页面：管理后台是服务端渲染页，指向远程同域地址（Cookie 仍在 WebView 里）
+    $('#adminLink').href = Repo.authUrl(`${BASE}/admin/`);
+  }
 }
 
 function canSee(column) {
@@ -115,8 +128,8 @@ async function loadProjects() {
   showView('projects');
   $('#pageSubtitle').textContent = '调查项目';
   try {
-    const data = await api('/api/projects');
-    state.projects = data.projects;
+    const data = await Repo.listProjects();
+    state.projects = data.projects || [];
     renderProjects();
   } catch (error) {
     toast(error.message, true);
@@ -146,14 +159,18 @@ async function loadProject(projectId) {
   showView('subcompartments');
   $('#pageSubtitle').textContent = '小班列表';
   try {
-    state.project = await api(`/api/projects/${projectId}`);
+    state.project = await Repo.getProject(projectId);
     state.filters = { section: '', township: '', village: '', number: '' };
     $('#projectTitle').textContent = state.project.filename;
-    $('#projectMeta').textContent = `共 ${state.project.subcompartments.length} 个小班`;
+    $('#projectMeta').textContent = `共 ${state.project.subcompartments?.length || 0} 个小班`;
     $('#exportAll').href = url(`/api/projects/${projectId}/export.xlsx`);
     $('#filterNumber').value = '';
     populateFilters();
     renderSubcompartments();
+    if (state.project.serverUpdateAvailable) {
+      toast('服务器上的项目已更新，但本机有未同步改动；同步后再打开即可更新离线数据', true);
+    }
+    applyExportGate();
   } catch (error) {
     toast(error.message, true);
     navigate('#/');
@@ -244,13 +261,11 @@ function renderSubcompartments() {
   $('#subcompartmentRows').querySelectorAll('[data-add-sub]').forEach((button) => {
     button.addEventListener('click', async () => {
       button.disabled = true;
-      try {
-        const data = await api(`/api/subcompartments/${button.dataset.addSub}/plots`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-        });
-        toast(`已新增样地 ${data.plot.plot_no}`);
-        navigate(`#/sub/${button.dataset.addSub}/${data.plot.id}`);
-      } catch (error) {
+  try {
+    const data = await Repo.addPlot(button.dataset.addSub);
+    toast(`已新增样地 ${data.plot.plot_no}`);
+    navigate(`#/sub/${button.dataset.addSub}/${data.plot.id}`);
+  } catch (error) {
         toast(error.message, true);
       } finally {
         button.disabled = false;
@@ -311,7 +326,7 @@ async function loadDetail(subId, plotId) {
   $('#pageSubtitle').textContent = '样地调查';
   $('#surveyTable').innerHTML = '';
   try {
-    const data = await api(`/api/subcompartments/${subId}`);
+    const data = await Repo.getDetail(subId);
     applyDetail(data, plotId);
     if (data.params?.has_track !== false) initTrackMap();
   } catch (error) {
@@ -353,9 +368,7 @@ async function switchPlot(plotId) {
 async function addPlot() {
   if (!state.detail) return;
   try {
-    const data = await api(`/api/subcompartments/${state.detail.id}/plots`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-    });
+    const data = await Repo.addPlot(state.detail.id);
     plotSurveyReady(state.detail, data.plot);
     state.detail.plots.push(data.plot);
     toast(`已新增样地 ${data.plot.plot_no}`);
@@ -374,10 +387,7 @@ async function renamePlot(value) {
     return;
   }
   try {
-    const data = await api(`/api/subcompartments/${state.detail.id}/plots/${plot.id}`, {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ plot_no: text }),
-    });
+    const data = await Repo.renamePlot(state.detail.id, plot.id, text);
     plot.plot_no = data.plot.plot_no;
     $('#plotNumber').value = plot.plot_no;
     renderPlotBar();
@@ -395,7 +405,7 @@ async function deletePlot() {
   const warn = `确认删除样地 ${plot.plot_no}？\n该样地的调查数据、照片、轨迹会一起删除，无法恢复。`;
   if (!window.confirm(warn)) return;
   try {
-    await api(`/api/subcompartments/${state.detail.id}/plots/${plot.id}`, { method: 'DELETE' });
+    await Repo.deletePlot(state.detail.id, plot.id);
     state.detail.plots = plots.filter((item) => item.id !== plot.id);
     state.plotId = state.detail.plots[0]?.id ?? null;
     renderDetail();
@@ -425,8 +435,19 @@ function renderDetail() {
   recalculateSurvey();
   renderPhotos();
   state.trackPoints = (plot?.track || []).slice();
-  const cached = readTrackCache();
-  if (cached.length > state.trackPoints.length) state.trackPoints = cached;
+  // 兼容旧版本用 localStorage 缓存的未保存轨迹点：发现更长就并入本机库一次，落库成功后再清旧键
+  const legacyTrack = readTrackCache();
+  const legacyKey = trackCacheKey();
+  if (legacyTrack.length > state.trackPoints.length) {
+    state.trackPoints = legacyTrack;
+    if (detail && plot && legacyKey) {
+      Repo.saveTrack(detail.id, plot.id, legacyTrack)
+        .then(() => { try { localStorage.removeItem(legacyKey); } catch (_) {} })
+        .catch(() => {});
+    }
+  } else if (legacyKey) {
+    try { localStorage.removeItem(legacyKey); } catch (_) {}
+  }
   applyParamsToDetail();
   updateTrackUI(true);
 }
@@ -454,8 +475,12 @@ function applyParamsToDetail() {
   } else {
     $('#photoHint').textContent = '';
   }
+  const onlineNow = state.sync
+    ? (state.sync.online && !state.sync.offline) : (navigator.onLine !== false);
   $('#trackStatus').textContent = hasTrack
-    ? `卫星底图需要网络；每 ${params.轨迹采样间隔 || 5} 秒取一个定位点。`
+    ? (onlineNow
+      ? `卫星底图需要网络；每 ${params.轨迹采样间隔 || 5} 秒取一个定位点。`
+      : `离线模式：卫星底图不可用，轨迹仍可记录并在本机保存；每 ${params.轨迹采样间隔 || 5} 秒取一个定位点。`)
     : '';
 }
 
@@ -577,11 +602,7 @@ async function resetSlotsByParams() {
   const extra = kept.length ? `；已填数据的 ${kept.join('、')} 保留在后` : '';
   if (!window.confirm(`按参数重排为 ${slots.length} 列（${fixed.join('、')}）${extra}？换下的列数据仍在库里，换回来还能看到。`)) return;
   try {
-    const data = await api(`/api/subcompartments/${detail.id}/slots`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ slots }),
-    });
+    const data = await Repo.saveSlots(detail.id, slots);
     applyDetail(data);
     toast(`已按参数重置为 ${slots.filter(Boolean).length} 列`);
   } catch (error) {
@@ -599,11 +620,7 @@ async function changeSlot(index, name) {
   if ((slots[index] || null) === next) return;
   slots[index] = next;
   try {
-    const data = await api(`/api/subcompartments/${detail.id}/slots`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ slots }),
-    });
+    const data = await Repo.saveSlots(detail.id, slots);
     applyDetail(data);
     toast(next ? `第 ${index + 1} 列：${next}` : `第 ${index + 1} 列已清空`);
   } catch (error) {
@@ -770,18 +787,21 @@ async function saveSurvey() {
   const detailId = state.detail.id;
   const plotId = plot.id;
   const revision = state.saveRevision;
-  const payload = JSON.stringify(plot.survey);
   state.saveInFlight = true;
   setSaveStatus('保存中…', 'saving');
   try {
-    const data = await api(`/api/subcompartments/${detailId}/plots/${plotId}/survey`, {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: payload,
-    });
-    if (revision === state.saveRevision && plot.id === plotId) {
-      plot.survey = data.survey;
-      plot.summary = data.summary;
-      plot.has_survey = data.has_survey;
-      setSaveStatus('已自动保存');
+    // 本地优先：先落 IndexedDB 并排队上传；断网也立即成功，恢复网络由同步引擎回放
+    const data = await Repo.saveSurvey(detailId, plotId, plot.survey);
+    if (revision === state.saveRevision) {
+      if (state.detail && state.detail.id === detailId) {
+        plot.survey = data.survey;
+        plot.summary = data.summary;
+        plot.has_survey = data.has_survey;
+      }
+      const pending = state.sync?.pending || 0;
+      const offline = state.sync && (state.sync.offline || !state.sync.online);
+      if (offline || pending > 0) setSaveStatus(`已存本机${pending ? ` · 待同步 ${pending}` : ''}`, 'saving');
+      else setSaveStatus('已保存');
     }
   } catch (error) {
     setSaveStatus('保存失败', 'error');
@@ -820,29 +840,34 @@ function updateSurveyInput(input) {
 
 /* ── 本机拍摄记录（v1.5）───────────────────────────────────────────
    照片只写手机相册、不上传服务器，所以界面上能给的只有「存到哪」这条线索：
-   文件名 + 相册相对路径 + 时间。记录存在本机 localStorage（按样地分键），
+   文件名 + 相册相对路径 + 时间。记录存在本机 localStorage（按小班+样地分键），
    换设备/清缓存就没了 —— 权威副本永远是相册里的那张图。 */
-function shotsKey(plotId) {
-  return `forest_shots_plot_${plotId}`;
+function shotsKey(subId, plotId) {
+  return `forest_shots_sub_${subId}_plot_${plotId}`;
 }
 
-function readShots(plotId) {
-  try { return JSON.parse(localStorage.getItem(shotsKey(plotId)) || '[]'); } catch (_) { return []; }
+function readShots(subId, plotId) {
+  try {
+    const scoped = localStorage.getItem(shotsKey(subId, plotId));
+    if (scoped != null) return JSON.parse(scoped);
+    // v1.9 之前只按样地分键：老记录读出来用，新记录一律写新键
+    return JSON.parse(localStorage.getItem(`forest_shots_plot_${plotId}`) || '[]');
+  } catch (_) { return []; }
 }
 
 function recordShot(shot) {
   const plot = currentPlot();
-  if (!plot) return;
+  if (!plot || !state.detail) return;
   try {
-    const list = readShots(plot.id);
+    const list = readShots(state.detail.id, plot.id);
     list.unshift(shot);
-    localStorage.setItem(shotsKey(plot.id), JSON.stringify(list.slice(0, 100)));
+    localStorage.setItem(shotsKey(state.detail.id, plot.id), JSON.stringify(list.slice(0, 100)));
   } catch (_) { /* 配额满不影响照片已存相册 */ }
 }
 
 function renderPhotos() {
   const plot = currentPlot();
-  const shots = plot ? readShots(plot.id) : [];
+  const shots = plot && state.detail ? readShots(state.detail.id, plot.id) : [];
   const box = $('#photoList');
   box.className = 'shot-list';
   box.innerHTML = shots.length
@@ -884,13 +909,23 @@ async function photoExif(file) {
   } catch (_) { return null; }
 }
 
+function dataUrlToBlob(dataUrl) {
+  const [head, body] = String(dataUrl).split(',');
+  const mime = (head.match(/data:([^;]+)/) || [])[1] || 'image/jpeg';
+  const binary = atob(body || '');
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
 async function keepExif(original, blob) {
   try {
     if (!(window.piexif && window.PhotoExif && original)) return blob;
     if (!/jpe?g/i.test(original.type || original.name || '')) return blob;
     const url = PhotoExif.preserveExifDataUrl(
       await blobToDataUrl(original), await blobToDataUrl(blob), window.piexif);
-    return await (await fetch(url)).blob();
+    // 不走 fetch(data:) —— 原生 CapacitorHttp 会拦截 fetch，base64 直接转 Blob 更稳
+    return dataUrlToBlob(url);
   } catch (_) { return blob; }
 }
 
@@ -1039,20 +1074,23 @@ function withTimeout(promise, ms, message) {
 async function photoFromPath(path, plugin) {
   if (!path) throw new Error('相机没有返回照片');
   let blob = null;
-  try {
-    const src = window.Capacitor.convertFileSrc ? window.Capacitor.convertFileSrc(path) : path;
-    const candidate = await (await fetch(src)).blob();
-    // 跨源拿到的可能是一页 HTML（不是图片），按内容类型判断，别把 HTML 当照片送进 Canvas
-    if (candidate.size > 0 && (!candidate.type || candidate.type.startsWith('image/'))) blob = candidate;
-  } catch (_) { /* 落到下面的原生读文件 */ }
-  if (!blob) {
-    if (!plugin || typeof plugin.readPhoto !== 'function') throw new Error('读取相机照片失败');
-    const raw = await plugin.readPhoto({ path });
-    const base64 = String((raw && raw.base64) || '');
-    if (!base64) throw new Error('相机照片为空');
-    blob = await (await fetch(`data:image/jpeg;base64,${base64}`)).blob();
+  // 原生桥优先：CapacitorHttp 开启后可能拦截本地 fetch，原生读 base64 最稳
+  if (plugin && typeof plugin.readPhoto === 'function') {
+    try {
+      const raw = await plugin.readPhoto({ path });
+      const base64 = String((raw && raw.base64) || '');
+      if (base64) blob = dataUrlToBlob(`data:image/jpeg;base64,${base64}`);
+    } catch (_) { blob = null; }
   }
-  if (!blob || !blob.size) throw new Error('相机照片为空');
+  if (!blob) {
+    try {
+      const src = window.Capacitor.convertFileSrc ? window.Capacitor.convertFileSrc(path) : path;
+      const candidate = await (await fetch(src)).blob();
+      // 跨源拿到的可能是一页 HTML（不是图片），按内容类型判断，别把 HTML 当照片送进 Canvas
+      if (candidate.size > 0 && (!candidate.type || candidate.type.startsWith('image/'))) blob = candidate;
+    } catch (_) { /* 落到下面的错误提示 */ }
+  }
+  if (!blob || !blob.size) throw new Error('读取相机照片失败');
   const name = String(path).split('/').pop() || 'capture.jpg';
   return new File([blob], name, { type: 'image/jpeg' });
 }
@@ -1288,15 +1326,22 @@ function readTrackCache() {
   try { return JSON.parse(localStorage.getItem(trackCacheKey()) || '[]'); } catch (_) { return []; }
 }
 
+function trackOnline() {
+  return state.sync ? (state.sync.online && !state.sync.offline) : (navigator.onLine !== false);
+}
+
 function initTrackMap() {
   if (state.map) {
     state.map.remove();
     state.map = null;
   }
   state.map = L.map('trackMap', { zoomControl: true, attributionControl: true }).setView([24.4, 102.5], 10);
-  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-    maxZoom: 19, attribution: 'Esri World Imagery',
-  }).addTo(state.map);
+  if (trackOnline()) {
+    // 卫星底图是 Esri 在线瓦片：离线时降级为无底图（轨迹线、起终点标记照常画）
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+      maxZoom: 19, attribution: 'Esri World Imagery',
+    }).addTo(state.map);
+  }
   state.polyline = L.polyline([], { color: '#36e27d', weight: 4, opacity: .95 }).addTo(state.map);
   setTimeout(() => state.map?.invalidateSize(), 100);
 }
@@ -1359,10 +1404,10 @@ function addTrackPoint(position) {
   const previous = state.trackPoints.at(-1);
   if (previous?.timestamp === point.timestamp) return;
   state.trackPoints.push(point);
-  try { localStorage.setItem(trackCacheKey(), JSON.stringify(state.trackPoints)); } catch (_) {}
   $('#trackAccuracy').textContent = point.accuracy ? `定位精度 ±${Math.round(point.accuracy)} m` : '定位已更新';
   updateTrackUI(state.trackPoints.length === 1);
   if (state.map && state.trackPoints.length > 1) state.map.panTo([point.lat, point.lng], { animate: true });
+  // 每 5 个点落一次本机库（IndexedDB），不再依赖 localStorage 的 5MB 配额
   if (state.trackPoints.length % 5 === 0) saveTrack(false);
 }
 
@@ -1399,16 +1444,20 @@ async function saveTrack(notify = true) {
   const plotId = plot.id;
   $('#trackStatus').textContent = '正在保存轨迹…';
   try {
-    const data = await api(`/api/subcompartments/${subId}/plots/${plotId}/track`, {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ points: state.trackPoints }),
-    });
-    if (plot.id === plotId) {
+    // 本地优先：写本机库并排队同步，断网也能保存
+    const data = await Repo.saveTrack(subId, plotId, state.trackPoints);
+    if (plot.id === plotId || plot.id < 0) {
       plot.track = data.points;
-      $('#trackStatus').textContent = `轨迹已保存，共 ${data.points.length} 个定位点。`;
+      plot.track_distance = data.distance;
+    }
+    if (state.detail?.id === subId && currentPlot() === plot) {
+      const offline = state.sync && (state.sync.offline || !state.sync.online);
+      $('#trackStatus').textContent = `轨迹已保存，共 ${data.points.length} 个定位点`
+        + (offline || (state.sync?.pending || 0) > 0 ? '（本机，待同步）。' : '。');
     }
     if (notify) toast('卫星轨迹已保存');
   } catch (error) {
-    $('#trackStatus').textContent = '云端保存失败，轨迹已保留在本机，可稍后重试。';
+    $('#trackStatus').textContent = '轨迹保存失败，轨迹点仍保留在当前页面内存，请检查存储空间后重试。';
     if (notify) toast(`轨迹保存失败：${error.message}`, true);
   }
 }
@@ -1481,10 +1530,282 @@ $('#takePhoto').addEventListener('click', startPhoto);
 $('#photoInput').addEventListener('change', (event) => handlePhoto(event.target.files[0]));
 $('#toggleTrack').addEventListener('click', () => state.recording ? stopTracking(true) : startTracking());
 $('#saveTrack').addEventListener('click', () => saveTrack(true));
+function downloadBlob(content, filename, mime) {
+  const blob = content instanceof Blob ? content : new Blob([content], { type: mime || 'application/octet-stream' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+}
+
 $('#exportTrack').addEventListener('click', (event) => {
-  if (!state.trackPoints.length) event.preventDefault();
+  event.preventDefault();
+  const plot = currentPlot();
+  if (!state.trackPoints.length || !state.detail || !plot) return;
+  try {
+    // 离线也能导出：前端按与后端 plot_gpx 相同的结构生成 GPX
+    const xml = OfflineCore.buildGpx(state.detail.fields || {}, plot, state.trackPoints);
+    downloadBlob(xml, `track_${state.detail.id}_${plot.id}.gpx`, 'application/gpx+xml');
+    toast('已导出 GPX（本机生成）');
+  } catch (error) {
+    toast(`导出 GPX 失败：${error.message}`, true);
+  }
+});
+
+function applyExportGate() {
+  const link = $('#exportAll');
+  if (!link) return;
+  const sync = state.sync || {};
+  const blocked = !sync.available ? false
+    : (!sync.online || sync.offline || (sync.pending || 0) > 0 || !!sync.authBlocked);
+  link.classList.toggle('export-locked', blocked);
+  link.setAttribute('aria-disabled', blocked ? 'true' : 'false');
+  link.title = blocked
+    ? '导出 Excel 需联网且本机无未同步改动（先同步再导出，避免导出旧数据）' : '';
+}
+
+$('#exportAll').addEventListener('click', (event) => {
+  const sync = state.sync || {};
+  if (sync.available === false) return;
+  if (!sync.online || sync.offline) {
+    event.preventDefault();
+    toast('离线模式不能导出 Excel，请联网后再导出', true);
+    return;
+  }
+  if ((sync.pending || 0) > 0) {
+    event.preventDefault();
+    toast(`还有 ${sync.pending} 项改动未同步，请先同步再导出，避免导出旧数据`, true);
+  }
+});
+
+function describeOp(op) {
+  const labels = {
+    'survey.save': '调查数据', 'track.save': '轨迹', 'slots.save': '树种槽位',
+    'plot.rename': '样地号', 'plot.delete': '删除样地', 'plot.add': '新增样地',
+  };
+  return labels[op && op.type] || (op && op.type) || '改动';
+}
+
+async function promptConflict() {
+  state.conflictPromptTimer = null;
+  if (state.promptingConflict) return;
+  state.promptingConflict = true;
+  try {
+    const op = await Repo.firstConflict();
+    if (!op) return;
+    const answer = window.confirm(
+      `同步冲突（${describeOp(op)}）\n${op.error || '服务器上的数据已被其他设备修改。'}\n\n`
+      + '点「确定」= 以本机为准，覆盖服务器版本；\n点「取消」= 采用服务器版本，放弃本机这项改动。',
+    );
+    await Repo.resolveConflict(op.seq, answer ? 'local' : 'server');
+  } catch (error) {
+    toast(`处理冲突失败：${error.message}`, true);
+  } finally {
+    state.promptingConflict = false;
+    if ((state.sync?.conflicts || 0) > 0 && !state.conflictPromptTimer) {
+      state.conflictPromptTimer = setTimeout(promptConflict, 400);
+    }
+  }
+}
+
+async function promptFailed() {
+  try {
+    const op = await Repo.firstFailed();
+    if (!op) return;
+    const answer = window.confirm(
+      `有一项改动被服务器拒绝（${describeOp(op)}）\n${op.error || '服务器没有接受这项改动。'}\n\n`
+      + '点「确定」= 放弃这项本机改动（服务器上已有的数据不受影响）；\n点「取消」= 先留着，稍后再处理。',
+    );
+    if (answer) await Repo.discardOp(op.seq);
+  } catch (error) {
+    toast(`放弃改动失败：${error.message}`, true);
+  }
+}
+
+function renderSyncUI(snapshot) {
+  const badge = $('#syncBadge');
+  const bar = $('#offlineBar');
+  if (!badge || !bar) return;
+  if (snapshot.available === false) {
+    badge.classList.add('hidden');
+    bar.classList.add('hidden');
+    applyExportGate();
+    return;
+  }
+  const offline = snapshot.offline || !snapshot.online;
+  let badgeText = '';
+  let badgeClass = '';
+  if (snapshot.authBlocked) { badgeText = '账号不一致'; badgeClass = 'error'; }
+  else if (snapshot.syncing) { badgeText = `同步中…${snapshot.pending ? ` ${snapshot.pending}` : ''}`; badgeClass = 'saving'; }
+  else if (snapshot.conflicts > 0) { badgeText = `待处理冲突 ${snapshot.conflicts}`; badgeClass = 'error'; }
+  else if (snapshot.failed > 0) { badgeText = `有 ${snapshot.failed} 项被拒绝`; badgeClass = 'error'; }
+  else if (snapshot.pending > 0) { badgeText = offline ? `离线 · 待同步 ${snapshot.pending} 项` : `待同步 ${snapshot.pending} 项`; badgeClass = 'saving'; }
+  else if (offline) { badgeText = '离线'; badgeClass = 'offline'; }
+  else if (snapshot.lastSyncAt) { badgeText = '已同步'; badgeClass = 'ok'; }
+  if (badgeText) {
+    badge.textContent = badgeText;
+    badge.className = `sync-badge ${badgeClass}`;
+    badge.classList.remove('hidden');
+    badge.title = [snapshot.lastError,
+      snapshot.lastSyncAt ? `最近同步 ${formatDate(snapshot.lastSyncAt)}` : ''].filter(Boolean).join(' · ');
+  } else {
+    badge.classList.add('hidden');
+  }
+
+  const parts = [];
+  if (snapshot.authBlocked) {
+    parts.push(snapshot.authError || '本机存在其他账号未同步改动');
+  } else {
+    if (offline) parts.push('离线模式（可查看与录入，联网后自动同步）');
+    if (snapshot.pending > 0) parts.push(`待同步 ${snapshot.pending} 项${snapshot.syncing ? '（同步中…）' : ''}`);
+    if (snapshot.failed > 0) parts.push(`有 ${snapshot.failed} 项被服务器拒绝`);
+    if (snapshot.lastError && !snapshot.syncing) parts.push(snapshot.lastError);
+  }
+  const showBar = snapshot.authBlocked || offline || snapshot.pending > 0 || snapshot.failed > 0 || !!snapshot.lastError;
+  bar.classList.toggle('hidden', !showBar);
+  $('#offlineText').textContent = parts.join(' · ');
+  const syncButton = $('#syncNow');
+  syncButton.classList.toggle('hidden', !(snapshot.online && !snapshot.authBlocked && snapshot.pending > 0));
+  syncButton.disabled = !!snapshot.syncing;
+  const discardButton = $('#discardFailed');
+  if (discardButton) discardButton.classList.toggle('hidden', !(snapshot.failed > 0 && !snapshot.authBlocked));
+
+  applyExportGate();
+
+  if (state.detail && !state.saveTimer && !state.saveInFlight) {
+    const node = $('#saveStatus');
+    if (node && !node.classList.contains('error')) {
+      if (snapshot.pending > 0 && (node.textContent === '已保存' || node.textContent.startsWith('已存本机'))) {
+        setSaveStatus(`已存本机 · 待同步 ${snapshot.pending}`, 'saving');
+      } else if (snapshot.pending === 0 && !offline && node.textContent.startsWith('已存本机')) {
+        setSaveStatus('已保存');
+      }
+    }
+  }
+
+  if (snapshot.conflicts > 0 && snapshot.online && !snapshot.syncing && !state.conflictPromptTimer) {
+    state.conflictPromptTimer = setTimeout(promptConflict, 250);
+  }
+}
+
+function handleRepoState(snapshot) {
+  const wasOnline = state.lastOnline;
+  const onlineNow = snapshot.online && !snapshot.offline;
+  state.sync = snapshot;
+  state.repoAvailable = snapshot.available !== false;
+  renderSyncUI(snapshot);
+  if (wasOnline !== onlineNow) {
+    state.lastOnline = onlineNow;
+    if (state.detail && state.detail.params?.has_track !== false
+        && !$('#detailView').classList.contains('hidden')) {
+      initTrackMap();
+      updateTrackUI(true);
+      applyParamsToDetail();
+    }
+    if (onlineNow) {
+      // 网络恢复：重新拉取项目列表/当前项目（同步引擎会自动回放 Outbox）
+      if (!$('#projectsView').classList.contains('hidden')) loadProjects();
+    }
+  }
+}
+
+function handlePlotRemapped(subId, oldId, newId) {
+  try {
+    const newKey = shotsKey(subId, newId);
+    [shotsKey(subId, oldId), `forest_shots_plot_${oldId}`].forEach((oldKey) => {
+      const value = localStorage.getItem(oldKey);
+      if (value == null) return;
+      if (localStorage.getItem(newKey) == null) localStorage.setItem(newKey, value);
+      localStorage.removeItem(oldKey);
+    });
+    const pending = readPendingCapture();
+    if (pending && pending.subId === subId && pending.plotId === oldId) {
+      savePendingCapture({ ...pending, plotId: newId });
+    }
+  } catch (_) {}
+  if (state.detail && state.detail.id === subId) {
+    (state.detail.plots || []).forEach((plot) => { if (plot.id === oldId) plot.id = newId; });
+    if (state.plotId === oldId) {
+      state.plotId = newId;
+      try { history.replaceState(null, '', `#/sub/${subId}/${newId}`); } catch (_) {}
+    }
+    if (!$('#detailView').classList.contains('hidden')) {
+      renderPlotBar();
+      renderPhotos();
+      updateTrackUI();
+    }
+  }
+  if (state.project) {
+    const row = (state.project.subcompartments || []).find((item) => item.id === subId);
+    if (row && Array.isArray(row.plots)) {
+      row.plots.forEach((plot) => { if (plot.id === oldId) plot.id = newId; });
+    }
+    if (!$('#subcompartmentsView').classList.contains('hidden')) renderSubcompartments();
+  }
+}
+
+function handleServerReplaced(subId) {
+  if (state.detail && state.detail.id === subId) {
+    Repo.getDetail(subId).then((detail) => {
+      if (!state.detail || state.detail.id !== subId) return;
+      applyDetail(detail, state.plotId);
+      if (detail.params?.has_track !== false) initTrackMap();
+      toast('已采用服务器版本');
+    }).catch((error) => toast(`刷新服务器版本失败：${error.message}`, true));
+  }
+  if (state.project && state.project.id) {
+    Repo.getProject(state.project.id).then((project) => {
+      if (!state.project || state.project.id !== project.id) return;
+      state.project = project;
+      if (!$('#subcompartmentsView').classList.contains('hidden')) renderSubcompartments();
+    }).catch(() => {});
+  }
+}
+
+$('#syncBadge').addEventListener('click', () => { Repo.syncNow().catch(() => {}); });
+$('#syncNow').addEventListener('click', async () => {
+  try {
+    await Repo.syncNow();
+    const sync = state.sync || {};
+    if ((sync.pending || 0) === 0 && !sync.lastError) toast('已全部同步');
+    else if (sync.lastError) toast(sync.lastError, true);
+  } catch (error) {
+    toast(`同步失败：${error.message}`, true);
+  }
+});
+$('#discardFailed').addEventListener('click', promptFailed);
+$('#prefetchAll').addEventListener('click', async () => {
+  const button = $('#prefetchAll');
+  if (!button) return;
+  button.disabled = true;
+  try {
+    const summary = await Repo.prefetchAll((progress) => {
+      $('#offlineBar').classList.remove('hidden');
+      $('#offlineText').textContent = `正在下载离线数据 ${progress.index}/${progress.total}：${progress.name}`
+        + (progress.status === 'failed' ? '（失败）' : '');
+    });
+    const parts = [`共 ${summary.total} 个项目`, `更新 ${summary.updated} 个`, `已缓存 ${summary.cached} 个`];
+    if (summary.skipped) parts.push(`跳过 ${summary.skipped} 个（待同步改动未清）`);
+    if (summary.failed.length) parts.push(`失败 ${summary.failed.length} 个：${summary.failed[0].name}（${summary.failed[0].error}）`);
+    toast(`离线数据下载完成：${parts.join('，')}`, summary.failed.length > 0);
+    await loadProjects();
+  } catch (error) {
+    toast(`下载离线数据失败：${error.message}`, true);
+  } finally {
+    button.disabled = false;
+    handleRepoState(Repo.getState());
+  }
 });
 window.addEventListener('hashchange', handleRoute);
+// 页面被系统回收前（切后台被杀、关标签页）把还没落库的调查表与轨迹冲一次
+window.addEventListener('pagehide', () => {
+  if (!state.detail || $('#detailView').classList.contains('hidden')) return;
+  if (state.saveTimer) saveSurvey();
+  if (state.trackPoints.length) saveTrack(false);
+});
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && state.detail && !$('#detailView').classList.contains('hidden')) {
     if (state.saveTimer) saveSurvey();
@@ -1504,26 +1825,58 @@ document.addEventListener('visibilitychange', () => {
 
 $('#logoutButton').addEventListener('click', async () => {
   let target = '/forest/logout';
+  const pending = state.sync?.pending || 0;
+  if (pending > 0) {
+    const ok = window.confirm(
+      `本机还有 ${pending} 项改动尚未同步到服务器。\n退出登录会清除这些本机改动（服务器上已有的数据不受影响），确定退出？`,
+    );
+    if (!ok) return;
+  }
+  const online = state.sync ? (state.sync.online && !state.sync.offline) : (navigator.onLine !== false);
+  if (!online) {
+    const ok = window.confirm('当前无网络：退出后本机离线数据与登录缓存将被清除。确定退出？');
+    if (!ok) return;
+  }
   try {
-    const payload = await fetch(url('/api/logout'), { method: 'POST' }).then((r) => r.json());
-    target = payload?.logout_url || target;
+    if (online) {
+      const payload = await fetch(url('/api/logout'), { method: 'POST' }).then((r) => r.json()).catch(() => null);
+      target = payload?.logout_url || target;
+    }
   } catch (_) {}
+  try { await Repo.logout(); } catch (_) {}
   state.me = null;
   state.detail = null;
   state.project = null;
-  location.href = target;
+  if (online) location.href = Repo.authUrl(target);
+  else showLogin();
 });
 
 async function bootstrap() {
+  if (!Repo) {
+    // repo.js 没加载成功（脚本 404/被拦）：后面所有读写都依赖它，只能停在登录页说明
+    showLogin();
+    return;
+  }
   try {
-    const me = await fetch(url('/api/me')).then((response) => response.json());
-    if (!me.user) {
-      showLogin(me.login_url);
+    const init = await Repo.init({
+      onStateChange: handleRepoState,
+      onRemapped: handlePlotRemapped,
+      onServerReplaced: handleServerReplaced,
+    });
+    state.repoAvailable = !!init.available;
+    const auth = await Repo.checkAuth();
+    if (!auth.me) {
+      showLogin(auth.login_url);
+      if (auth.expired) toast(Repo.getState().authError || '离线登录已过期，请联网重新登录', true);
       return;
     }
-    state.me = me;
+    state.me = auth.me;
     hideLogin();
     updateTopbar();
+    if (auth.blocked) toast(state.sync.authError || '本机存在其他账号的未同步改动', true);
+    if (!state.repoAvailable) toast('本机存储不可用：已退回在线模式', true);
+    else if (auth.offline) toast('离线模式：使用上次验证的登录身份，可正常查看与录入');
+    handleRepoState(Repo.getState());
     await handleRoute();
     setTimeout(resumePendingCapture, 600);   // 上次被相机顶掉、今天重新进 App 时补存
   } catch (error) {

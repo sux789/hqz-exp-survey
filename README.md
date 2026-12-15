@@ -4,7 +4,7 @@ Excel 驱动的中幼林样地调查 App：管理员在 `/admin/` 上传调查�
 
 - **线上**：`https://forest.bibook.top/exp-survey/`（gateway 挂载，appspec 在 `deploy/`）
 - **本地**：`/usr/bin/python3 main.py` → <http://127.0.0.1:5000>
-- **App**：`top.bibook.expsurvey`「抚育调查」，Capacitor 远程 URL 壳，网页更新无需重装
+- **App**：`top.bibook.expsurvey`「抚育调查」，Capacitor 壳内置离线前端（v1.9）；断网可查看与录入，联网自动同步
 
 ## 账号与权限
 
@@ -41,6 +41,15 @@ Excel 驱动的中幼林样地调查 App：管理员在 `/admin/` 上传调查�
 
 **换树种不会丢老数据**：项目覆盖更新后，已填样地的调查数据仍是旧树种结构，读取时自动补齐成当前树种的完整骨架（缺的记 0），原文不动；页面上继续填并保存也不影响旧值（v1.6.1）。
 
+## 离线调查与操作日志（v1.9）
+
+- **离线包**：登录后在线打开项目会自动把整项目快照（项目+schema+全部小班详情）写入 IndexedDB；项目页「下载离线数据」可批量预取所有项目。
+- **离线操作**：调查录入、改树种槽位、新增/改号/删除样地、轨迹记录与 GPX 导出都可断网进行；拍照仍只写系统相册（C20）。Excel 导出需联网且无待同步改动（防导出旧数据）。
+- **同步**：写操作先落本机并进入 Outbox，联网后按顺序回放；`X-Client-Mutation-Id` 幂等（重试不重复写入/建房）；`X-Base-Revision` 检测服务器是否被别处改过，冲突 409 时弹窗让人选「以本机为准 / 采用服务器版本」，不静默覆盖。恢复网络自动重试（指数退避）。
+- **登录缓存**：离线 14 天内使用上次校验通过的身份；恢复网络静默复核 `/api/me`；换账号且本机有未同步改动时拒绝同步。不缓存密码、不写 session（C16 不变）。
+- **操作日志**：`audit_log` 记录每位用户的调查、槽位、样地、轨迹、导出、上传/覆盖/隐藏等动作；离线回放额外记录发生时间（`client_at`）、设备号与 mutation id。管理员后台「操作日志」或 `GET /admin/api/audit-logs?limit=100&actor=&project_id=&action=` 查看。
+- **APK 构建**：先 `python3 tools/build_www.py` 生成 `www/index.html` + `www/static/`，再 `npx cap sync android`；Actions 已包含该步骤。登录从内置页跳门户 `/forest/login?next=/exp-survey/?from_app=1`，回跳本地页。**真机探针（Cookie 桥）见 doc/032 §7**。
+
 ## 照片与导出
 
 - **拍照（v1.5 起只存手机相册，不上传服务器）**：原生相机（`AppPermissions.takePhoto`，直接进相机，**没有「从相册选择」入口**）→ Canvas 等比压缩（参数「压缩最长边/质量」）→ 左下角白底黑字水印（项目名/林班/小班+样地/说明/时间/坐标，逐项可关）→ 回写原片 EXIF → `savePhoto` 写入相册 `Pictures/{目录}/{文件名}.jpg`。水印的时间与经纬度**优先取原片 EXIF**，读不到才退回设备定位与当前时间。
@@ -52,9 +61,11 @@ Excel 驱动的中幼林样地调查 App：管理员在 `/admin/` 上传调查�
 ```bash
 /usr/bin/python3 -m pip install -r requirements.txt
 /usr/bin/python3 main.py
-/usr/bin/python3 -m unittest discover -s tests -v          # 38 项（Python）
+/usr/bin/python3 -m unittest tests.test_app -v           # 90 项（Python）
 node tests/test_exif.js                                     # 前端 EXIF 纯逻辑（20 条）
-node tests/test_photo_tpl.js                                # 照片命名/相册目录/水印行（26 条）
+node tests/test_photo_tpl.js                                # 照片命名/相册目录/水印行（34 条）
+node tests/test_offline_core.js                             # 离线校验/槽位/GPX（30 条）
+node tests/test_repo.js                                    # 仓库层：写锁/乐观锁/冲突作用域/丢弃（18 条）
 PYTHON=/usr/bin/python3 bash tools/run.sh --out out/ --data data/中幼林抚育林木采伐调查设计总表.xlsx --json
 ```
 

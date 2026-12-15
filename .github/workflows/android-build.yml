@@ -8,6 +8,11 @@ on:
     paths:
       - 'android/**'
       - 'www/**'
+      # www/ 由 tools/build_www.py 从这两处生成：只改前端而没重跑生成时，
+      # 不带上它们就会用旧 www 出包，APK 里是上一版页面
+      - 'static/**'
+      - 'templates/**'
+      - 'tools/build_www.py'
       - 'package.json'
       - 'capacitor.config.json'
       - '.github/workflows/android-build.yml'
@@ -31,6 +36,16 @@ jobs:
           node-version: '22'
 
       # capacitor.settings.gradle 引用 ../node_modules，assets/public 由 cap sync 再生成
+      - name: 离线逻辑自检（node 直跑，无依赖）
+        run: |
+          node --check static/app.js
+          node --check static/repo.js
+          node tests/test_offline_core.js
+          node tests/test_repo.js
+
+      - name: 构建离线页面（www 静态资源）
+        run: python3 tools/build_www.py
+
       - name: 安装依赖并同步 Capacitor
         run: |
           npm install --no-fund --no-audit

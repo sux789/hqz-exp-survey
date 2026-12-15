@@ -1,35 +1,24 @@
 # STATE — 状态快照
 
-- **版本**：v1.8.11 ｜ **更新**：2026-12-15
-- **能跑**：`python3 main.py`；免登录 `EXP_LOCAL_USER=姓名`（=管理员）。
-- **账号**：只读 forest-data 门户（`is_admin=1` 即管理员），不自建账号。
-- **样地**：一个小班可多块（唯一键 `subcompartment_id+plot_no`，上传自带「样地 1」）；chip 切换/新增/改号/删除（至少一块）。**统计口径**：株数=活立木+采伐、保留=活立木、强度=采伐÷伐前（C22）。**覆盖主键**=参数「唯一ID列」，默认小班号，上传查非空+唯一（C26）；列表首列/详情标题按它显示（C27）。
-- **拍照**：**只存相册、不上传**（C20）。原生相机 → 压缩 + 水印 → `Pictures/{目录}/{文件名}.jpg`，相机被顶掉自动补存；doc/010。
-- **轨迹**：默认关闭（「功能」默认只有「拍照」），要就加「轨迹」；不开时不校验采样间隔。
-- **导出**：一个 xlsx、每块样地一张 sheet（`小班号-样地号`，自然序）；照片恒 0。
-- **树种**：槽位由「调查树种」下拉选，首次固化按已填数扩列（C21/C23）；无公式走「代用」（doc/021/023）。
-- **已验证**：Python 78 + node 34 + EXIF 20；七门 PASS。
-- **权限**：上传/覆盖/隐藏只在 `/admin/`（本人或管理员）。
-- **缓存**：静态资源带 `?v=` 版本号（v1.8.11）。
-- **部署**：`bash deploy.sh`（预检→备份→同步→appspec→HUP）；APK 由 Actions 出。
-- **已知限制**：浏览器轨迹需页面常开；WebView 下载未实测；APK<v1.2 无补存。
-- **下一步**：1. APK 验相册/补存 2. 现场全流程（复核新口径）3. 导出改后台。
-- **最近文档**：doc/030-v1.8.11_导出命名乡镇村林班小班.md｜ **活跃约束**：C01–C28
+- **版本**：v1.9.0 ｜ **更新**：2026-12-16
+- **能跑**：`python3 main.py`；免登录 `EXP_LOCAL_USER=姓名`。离线 APK 前端由 `tools/build_www.py` 生成 `www/`。
+- **账号**：只读 forest-data 门户（`is_admin=1` 管理员）；离线 14 天内用缓存身份（不存密码、不写 session）。
+- **离线（v1.9）**：`Repo`（IndexedDB `expsurvey-offline`: projects/subs/outbox/meta）本地优先；Outbox 单飞回放；mutationId 幂等（`client_mutations`）；`X-Base-Revision` 409 由人二选一不静默覆盖；在线开项目自动下 `/api/projects/<id>/snapshot`，「下载离线数据」可批量预取；不强制。
+- **操作日志**：`audit.py` + `audit_log`，actor 只认登录态；记在线/离线回放（`client_at`/`device_id`/`mutation_id`）；后台可查（仅管理员）。
+- **样地/照片/轨迹/导出**：C19–C28 口径不变；拍照只存相册；GPX 前端生成、底图降级；导出离线锁定；轨迹默认关。
+- **已验证**：Python 90 + node 34/20/30/18；七门全 PASS（`doc/health/last_gates.json`）。
+- **部署**：`bash deploy.sh`（自动迁移 + C34 校验）；APK：`build_www.py` → `npx cap sync android` → Actions tag。
+- **待真机验证（P0）**：见 doc/032 §7（离线内置页 / `from_app=1` 回跳 / Cookie 桥 / 原生相机）。
+- **下一步**：1. 真机探针+APK 验证 2. 现场飞行模式全流程 3. 导出改后台。
+- **最近文档**：`doc/033-v1.9.0_离线健壮性加固与上线前校验.md` ｜ **活跃约束**：C01–C34
 
 ## 资产活跃度
 
-| 资产 | 版本 | 作用 | 处置 |
-|---|---|---|---|
-| workbook.py | v1.3 | 解析基础表/样地表、唯一ID列上传检查 | 保留 |
-| param_parser.py | v1.11 | 参数校验与默认值（含占位符/水印） | 保留 |
-| auth.py | v1.2 | 只读 forest-data 登录态 | 保留 |
-| app.py | v1.9 | API、鉴权、样地、槽位、主键列、覆盖按唯一ID列 | 保留 |
-| static/app.js | v1.9 | 界面、样地/拍照/树种列/统计区、主键列前置 | 保留 |
-| export_xlsx.py | v1.7 | 全量导出：每样地一 sheet（乡镇-村-林班-小班-样地）、自然序、汇总项 | 保留 |
-| photo_exif.js + piexif.js + photo_tpl.js | v1.7 | EXIF 读回写；命名/目录/水印 | 保留（旧冒烟脚本待更新） |
-| AppPermissionsPlugin.java | v1.5 | 原生相机+相册写入（需 v1.1+） | 保留 |
-| admin.html / admin.js | v1.2 | 管理员上传/覆盖（用户走门户） | 保留 |
-| calculations.py | v1.8 | 材积、汇总（伐前）、分摊凑十、槽位、轨迹 | 保留 |
-| tests/*（app/exif/photo_tpl） | v1.5 | 工作簿/API/样地/导出/EXIF 回归 | 保留 |
-| data/程序参数模板.xlsx | v1.7 | 13 个 key 模板（含代用/唯一ID列） | 保留 |
-| tools/run.sh | v1.0 | 七门体检与结构化结果 | 保留 |
+| 资产 | 版本 | 作用 |
+|---|---|---|
+| workbook.py / param_parser.py / auth.py | v1.3 / v1.11 / v1.2 | 工作簿解析、参数校验；只读门户登录态 |
+| app.py + audit.py | v1.10 | API/鉴权/样地/槽位/幂等/409/snapshot/日志 |
+| static/repo.js + offline_store.js + offline_core.js | v1.1 | IndexedDB 仓库、Outbox 同步、离线校验/GPX |
+| static/app.js + style.css + admin.* | v1.11 / v1.4 | 界面/离线状态/导出闸门/登录页下载提示；后台 |
+| export_xlsx.py / calculations.py / photo_* + AppPermissionsPlugin | v1.7 / v1.8 / v1.7+v1.5 | 导出与汇总；命名/水印/EXIF/原生相机 |
+| tools/build_www.py + tests/* + 参数模板 | v1.0 / v1.8 | 离线前端构建；Python 90 + node 34/20/30/18 |

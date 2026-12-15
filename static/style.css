@@ -223,6 +223,11 @@ input:focus, select:focus { border-color: var(--green-2); box-shadow: 0 0 0 3px 
 .login-card input:focus { border-color: var(--green-2); outline: 2px solid #32755222; }
 .login-card .button.wide { width: 100%; margin-top: 16px; }
 .login-error { min-height: 18px; margin-top: 10px; color: var(--red); font-size: 12px; }
+.login-download { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.login-download strong { display: block; font-size: 14px; }
+.login-download p { margin-top: 6px; color: var(--muted); font-size: 13px; }
+.login-download .login-url { margin-top: 8px; font-size: 12px; word-break: break-all; }
+.login-note { margin-top: 14px; color: var(--red); font-size: 12px; }
 
 .admin-page { max-width: 1180px; }
 .admin-card { margin-bottom: 18px; padding: 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: 0 2px 10px #253e3005; }
@@ -277,3 +282,21 @@ input:focus, select:focus { border-color: var(--green-2); box-shadow: 0 0 0 3px 
 /* 顶栏文字按钮（退出/返回）：不再塞进 38px 方框，避免「退出」换行溢出 */
 button.top-link { background: transparent; cursor: pointer; font-family: inherit; }
 .admin-table { min-width: 720px; }
+
+/* 离线同步状态（v1.9） */
+.heading-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.sync-badge { display: inline-flex; align-items: center; min-height: 28px; padding: 4px 10px; border: 1px solid #ffffff55; border-radius: 99px; color: #eaf3ed; background: #ffffff14; cursor: pointer; font: inherit; font-size: 11px; white-space: nowrap; }
+.sync-badge.ok { color: #d5eadc; }
+.sync-badge.saving { color: #ffe0a6; border-color: #ffe0a677; }
+.sync-badge.offline { color: #fff; background: #ffffff26; }
+.sync-badge.error { color: #ffd0ca; border-color: #ffb4ac; background: #b4433833; }
+.offline-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px max(18px, calc((100vw - 1440px) / 2)); color: #5b4415; background: #fff4d6; border-bottom: 1px solid #f0dcae; font-size: 12px; }
+.offline-bar .button.small { flex-shrink: 0; }
+.button.export-locked { opacity: .45; cursor: not-allowed; }
+.audit-table td { vertical-align: top; font-size: 12px; }
+.audit-table small { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; }
+.audit-detail { max-width: 320px; white-space: normal; word-break: break-word; color: var(--muted); font-size: 11px; }
+@media (max-width: 640px) {
+  .offline-bar { align-items: flex-start; flex-direction: column; gap: 6px; }
+  .heading-actions { justify-content: flex-start; }
+}

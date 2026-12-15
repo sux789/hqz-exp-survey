@@ -3,35 +3,173 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <title>抚育调查</title>
-  <style>
-    html, body { height: 100%; }
-    body {
-      margin: 0; display: flex; align-items: center; justify-content: center;
-      background: #24543b; color: #fff;
-      font: 15px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-    }
-    .box { text-align: center; padding: 24px; }
-    .mark {
-      display: grid; place-items: center; width: 64px; height: 64px; margin: 0 auto 16px;
-      border: 1px solid #ffffff55; border-radius: 18px; background: #ffffff14;
-      font-size: 30px; font-weight: 700;
-    }
-    strong { display: block; font-size: 21px; letter-spacing: .04em; }
-    span { display: block; margin-top: 8px; color: #ffffffa8; font-size: 12px; }
-  </style>
+  <meta name="theme-color" content="#24543b">
+  <meta name="exp-base" content="https://forest.bibook.top/exp-survey">
+  <meta name="exp-version" content="v1.9.0">
+  <title>中幼林抚育调查</title>
+  <script>
+    // APK 内置离线页面（v1.9）：远程登录成功页带 from_app=1 → 跳回本地页面继续用
+    // （Cookie 已存在 WebView CookieManager，CapacitorHttp 发 API 请求会自动携带）
+    (function () {
+      try {
+        if (new URLSearchParams(location.search).get('from_app') !== '1') return;
+        if (!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function'
+          && window.Capacitor.isNativePlatform())) return;
+        if (location.protocol === 'https:' && location.hostname === 'localhost') return;
+        location.replace('https://localhost/index.html');
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="static/vendor/leaflet.css">
+  <link rel="stylesheet" href="static/style.css?v=v1.9.0">
 </head>
 <body>
-  <div class="box">
-    <div class="mark">林</div>
-    <strong>抚育调查</strong>
-    <span id="hint">正在连接服务器…</span>
+  <header class="topbar">
+    <button id="backButton" class="icon-button hidden" type="button" aria-label="返回">←</button>
+    <div class="brand">
+      <span class="brand-mark">林</span>
+      <div><strong>中幼林抚育调查</strong><small id="pageSubtitle">调查项目</small></div>
+    </div>
+    <span class="spacer"></span>
+    <span id="saveStatus" class="save-status hidden"></span>
+    <button id="syncBadge" class="sync-badge hidden" type="button" title="点击立即同步"></button>
+    <span id="currentUser" class="current-user hidden"></span>
+    <a id="adminLink" class="top-link hidden" href="admin/">管理</a>
+    <button id="logoutButton" class="top-link hidden" type="button">退出</button>
+  </header>
+  <div id="offlineBar" class="offline-bar hidden" role="status">
+    <span id="offlineText"></span>
+    <button id="syncNow" class="button secondary small hidden" type="button">立即同步</button>
+    <button id="discardFailed" class="button secondary small hidden" type="button">放弃这项</button>
   </div>
-  <script>
-    // 远程 URL 壳：页面本体在服务端，APK 只在首次安装时打包这一页
-    setTimeout(function () {
-      document.getElementById('hint').textContent = '网络不可用，请检查连接后重新打开';
-    }, 12000);
-  </script>
+
+  <main>
+    <section id="projectsView" class="page narrow">
+      <div class="page-heading">
+        <div><p class="eyebrow">FIELD SURVEY</p><h1>调查项目</h1><p>选择已下发的调查设计总表，开始样地调查。</p></div>
+        <div class="heading-actions">
+          <button id="prefetchAll" class="button secondary" type="button" title="联网时把所有项目的详情一次下载到本机，断网也能查看与录入">下载离线数据</button>
+          <span class="count-badge" id="projectCount">0 个项目</span>
+        </div>
+      </div>
+      <div id="adminTip" class="notice-card hidden">
+        调查项目由管理员统一上传与更新，如需新增或覆盖文件请到 <a href="admin/">管理后台</a>。
+      </div>
+      <div class="section-heading"><h2>项目文件</h2><span>文件名即项目名称</span></div>
+      <div id="projectList" class="project-list"></div>
+    </section>
+
+    <section id="subcompartmentsView" class="page wide hidden">
+      <div class="page-heading">
+        <div><p class="eyebrow">SUBCOMPARTMENTS</p><h1 id="projectTitle"></h1><p id="projectMeta"></p></div>
+        <a id="exportAll" class="button secondary" href="#" download>导出全部样地 Excel</a>
+      </div>
+      <div class="filter-card">
+        <div class="filter-grid">
+          <label>标段<select id="filterSection"><option value="">全部标段</option></select></label>
+          <label>乡镇（林场）<select id="filterTownship"><option value="">全部乡镇</option></select></label>
+          <label>村委会<select id="filterVillage"><option value="">全部村委会</option></select></label>
+          <label class="search-field">小班号<input id="filterNumber" type="search" placeholder="输入小班号模糊搜索" autocomplete="off"></label>
+          <button id="resetFilters" class="button secondary" type="button">重置筛选</button>
+        </div>
+        <div class="filter-result"><span id="filterCount"></span><span>点击小班号进入样地调查</span></div>
+      </div>
+      <div class="table-card">
+        <table class="data-table">
+          <thead id="subcompartmentHead"></thead>
+          <tbody id="subcompartmentRows"></tbody>
+        </table>
+        <div id="emptySubcompartments" class="empty-state hidden">没有符合当前条件的小班，请调整筛选条件。</div>
+      </div>
+    </section>
+
+    <section id="detailView" class="page survey-page hidden">
+      <div class="survey-heading">
+        <div><p class="eyebrow">PLOT SURVEY</p><h1><span id="subcompartmentTitle"></span><span class="plot-label">样地表</span></h1><p id="subcompartmentMeta"></p></div>
+        <div class="plot-bar">
+          <div class="plot-bar-main">
+            <span class="plot-bar-label">样地</span>
+            <div id="plotChips" class="plot-chips" role="tablist" aria-label="样地号"></div>
+            <button id="addPlot" class="plot-add" type="button">＋ 新增样地</button>
+          </div>
+          <div class="plot-bar-side">
+            <label class="plot-rename">当前样地号<input id="plotNumber" type="text" maxlength="20" placeholder="如 1" autocomplete="off"></label>
+            <button id="deletePlot" class="plot-delete hidden" type="button">删除本样地</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="summary-strip">
+        <div><span>样地株数</span><strong id="summaryCount">0</strong><small>株</small></div>
+        <div><span>平均胸径</span><strong id="summaryDbh">0.0</strong><small>cm</small></div>
+        <div><span>每公顷株数</span><strong id="summaryPerHaCount">0</strong><small>株</small></div>
+        <div><span>每公顷蓄积</span><strong id="summaryPerHaVolume">0.000</strong><small>m³</small></div>
+        <div><span>保留株数</span><strong id="summaryRemaining">0</strong><small>株</small></div>
+        <div><span>作业后每亩株数</span><strong id="summaryPerMuAfter">0</strong><small>株/亩</small></div>
+        <div><span>小班采伐株数</span><strong id="summarySmallClassCut">—</strong><small>株</small></div>
+        <div><span>株数强度</span><strong id="summaryCountIntensity">0.00</strong><small>%</small></div>
+        <div><span>蓄积强度</span><strong id="summaryVolumeIntensity">0.00</strong><small>%</small></div>
+        <div class="accent"><span>树种组成</span><strong id="summaryComposition">—</strong></div>
+      </div>
+
+      <p id="slotNotice" class="slot-notice hidden"></p>
+
+      <section class="survey-card">
+        <div class="survey-table-wrap">
+          <table id="surveyTable" class="survey-table"></table>
+        </div>
+        <div class="formula-note" id="formulaNote"></div>
+      </section>
+
+      <div id="toolsGrid" class="tools-grid">
+        <section id="photoCard" class="tool-card">
+          <div class="card-heading compact"><div><p class="eyebrow">FIELD PHOTOS</p><h2>样地照片</h2><p id="photoHint">拍照后压缩并写入手机相册。</p></div></div>
+          <!-- 原生 App 走 AppPermissions.takePhoto（直接进相机，不给相册入口）；
+               浏览器/旧包回退到 capture 输入框，同样只调相机、不提供「选择图片」 -->
+          <input id="photoInput" type="file" accept="image/*" capture="environment" hidden>
+          <div class="button-row"><button id="takePhoto" class="button primary" type="button">拍照</button><span id="photoStatus" class="inline-status"></span></div>
+          <div id="photoList" class="shot-list"></div>
+        </section>
+
+        <section id="trackCard" class="tool-card track-card hidden">
+          <div class="card-heading compact"><div><p class="eyebrow">SATELLITE TRACK</p><h2>卫星轨迹</h2><p>记录 WGS-84 定位点，轨迹会保存在当前小班。</p></div><span id="trackBadge" class="track-badge">未记录</span></div>
+          <div id="trackMap" class="track-map"></div>
+          <div class="track-stats"><span>轨迹点 <strong id="trackPoints">0</strong></span><span>距离 <strong id="trackDistance">0.00</strong> km</span><span id="trackAccuracy">等待定位</span></div>
+          <div class="button-row">
+            <button id="toggleTrack" class="button primary" type="button">开始记录</button>
+            <button id="saveTrack" class="button secondary" type="button">保存轨迹</button>
+            <a id="exportTrack" class="button secondary disabled" href="#" aria-disabled="true">导出 GPX</a>
+          </div>
+          <p id="trackStatus" class="inline-status">卫星底图需要网络；浏览器定位需要授权。</p>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <div id="loginMask" class="login-mask hidden">
+    <div class="login-card">
+      <span class="brand-mark large">林</span>
+      <h1>需要登录</h1>
+      <p>本应用使用森林门户统一账号，请登录后继续。</p>
+      <a id="loginLink" class="button primary wide" href="/forest/login">去登录</a>
+      <div id="appDownload" class="login-download">
+        <strong>手机 App（可离线调查）</strong>
+        <p>外业现场常没信号：装 App 后先「下载离线数据」，断网也能查看与录入，联网自动同步。</p>
+        <a id="appDownloadLink" class="button secondary wide" href="https://www.pgyer.com/fuyudiaocha" target="_blank" rel="noopener">下载安卓 App</a>
+        <p class="login-url">下载地址：https://www.pgyer.com/fuyudiaocha</p>
+      </div>
+      <p id="repoMissing" class="login-note hidden">本机存储组件加载失败：页面无法保存数据，请刷新重试或改用手机 App。</p>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script src="static/vendor/leaflet.js"></script>
+  <script src="static/vendor/piexif.js?v=v1.9.0"></script>
+  <script src="static/photo_exif.js?v=v1.9.0"></script>
+  <script src="static/photo_tpl.js?v=v1.9.0"></script>
+  <script src="static/offline_core.js?v=v1.9.0"></script>
+  <script src="static/offline_store.js?v=v1.9.0"></script>
+  <script src="static/repo.js?v=v1.9.0"></script>
+  <script src="static/app.js?v=v1.9.0"></script>
 </body>
 </html>

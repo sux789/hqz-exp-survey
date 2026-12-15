@@ -23,6 +23,19 @@ if [ ! -f "$APPSPEC" ]; then
   exit 2
 fi
 
+# 线上跑的是工作区里的文件：没提交就推上去，等于线上有一份 git 里找不到的代码，
+# 出事时无法回滚到确定版本。要强行发就 ALLOW_DIRTY=1。
+DEPLOY_PATHS="app.py auth.py audit.py workbook.py param_parser.py calculations.py export_xlsx.py main.py requirements.txt templates static"
+if [ "${ALLOW_DIRTY:-0}" != "1" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  dirty=$(git status --porcelain -- $DEPLOY_PATHS)
+  if [ -n "$dirty" ]; then
+    echo "以下部署文件有未提交的改动，部署中止：" >&2
+    echo "$dirty" >&2
+    echo "  先提交，或确认无误后 ALLOW_DIRTY=1 bash deploy.sh" >&2
+    exit 5
+  fi
+fi
+
 echo "0/5 预检 forest-data 凭证（统一账号靠它，缺一个全员登录失效）"
 if ! ssh "$REMOTE" "test -r /home/www/bibook_deploy/apps/forest-data/web/.secret_key && test -r '$DB'"; then
   echo "预检失败：gateway 进程读不到 forest-data 的 .secret_key 或 forest_web.db" >&2
@@ -30,8 +43,8 @@ if ! ssh "$REMOTE" "test -r /home/www/bibook_deploy/apps/forest-data/web/.secret
   exit 3
 fi
 
-echo "1/6 备份线上数据库（WAL 下必须用 sqlite3 .backup）"
-ssh "$REMOTE" "
+echo "1/6 备份线上数据库与照片（WAL 下必须用 sqlite3 .backup）"
+backup_log=$(ssh "$REMOTE" "
   set -e
   DB='${SURVEY_DB}'
   DIR=\$(dirname \"\$DB\")
@@ -46,13 +59,27 @@ ssh "$REMOTE" "
   else
     echo '  首次部署，无库可备份'
   fi
-"
+  # 照片与上传的原始表格不在库里：库里只存文件名，丢了就找不回来
+  ARGS=''
+  if [ -d \"\$DIR/photos\" ]; then ARGS=\"\$ARGS photos\"; fi
+  if [ -d \"\$DIR/uploads\" ]; then ARGS=\"\$ARGS uploads\"; fi
+  if [ -n \"\$ARGS\" ]; then
+    TS=\$(date +%Y%m%d_%H%M%S)
+    TAR=\"\$DIR/backups/deploy_\${TS}_files.tar\"
+    tar -cf \"\$TAR\" -C \"\$DIR\" \$ARGS
+    ls -1t \"\$DIR/backups\"/deploy_*_files.tar 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)) | xargs -r rm -f || true
+    echo \"  已打包照片与上传文件 → \$TAR\"
+  fi
+") || { echo "备份失败，部署中止（上方为服务器输出）" >&2; exit 4; }
+echo "$backup_log"
+BACKUP_DB=$(printf '%s\n' "$backup_log" | sed -n 's/.*已备份并校验 → //p' | tail -n 1)
+BACKUP_FILES=$(printf '%s\n' "$backup_log" | sed -n 's/.*已打包照片与上传文件 → //p' | tail -n 1)
 
 echo "2/6 建目录并同步代码 → ${REMOTE}:${DEST}"
 ssh "$REMOTE" "mkdir -p '$DEST/instance' '$GATEWAY/apps_root'"
 # 注意：--exclude 用 '/' 锚定，避免误伤同名子目录（supervision 踩坑固化）
 rsync -avz --exclude '__pycache__/' --exclude '*.pyc' --exclude '.DS_Store' \
-  ./app.py ./auth.py ./workbook.py ./param_parser.py ./calculations.py ./export_xlsx.py \
+  ./app.py ./auth.py ./audit.py ./workbook.py ./param_parser.py ./calculations.py ./export_xlsx.py \
   ./main.py ./requirements.txt \
   "$REMOTE:$DEST/"
 rsync -avz --exclude '__pycache__/' --exclude '.DS_Store' ./templates/ "$REMOTE:$DEST/templates/"
@@ -77,10 +104,28 @@ echo "6/6 优雅重载 gateway 并验证"
 ssh "$REMOTE" "pid=\$(systemctl --user show -p MainPID --value gateway.service); \
   if [ -n \"\$pid\" ] && [ \"\$pid\" != 0 ]; then kill -HUP \"\$pid\"; else systemctl --user restart gateway.service; fi"
 sleep 3
-code=$(curl -s -o /dev/null -w "%{http_code}" https://forest.bibook.top/exp-survey/)
-loc=$(curl -s -o /dev/null -w "%{redirect_url}" https://forest.bibook.top/exp-survey/)
+BASE_URL=${BASE_URL:-https://forest.bibook.top/exp-survey}
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/")
+loc=$(curl -s -o /dev/null -w "%{redirect_url}" "$BASE_URL/")
 echo "deploy: 已同步；GET /exp-survey/ → $code ${loc:+→ $loc}"
+failed=0
 case "$loc" in
-  *forest/login*) echo "  登录跳转正常（统一账号）" ;;
-  *) echo "  警告：未跳到 /forest/login，检查 secret_key / FOREST_DB" >&2 ;;
+  *forest/login*) echo "  ✓ 登录跳转正常（统一账号）" ;;
+  *) echo "  ✗ 未跳到 /forest/login，检查 secret_key / FOREST_DB" >&2; failed=1 ;;
 esac
+# 离线版依赖这三个脚本：少一个，登录页与离线录入就整体不可用（静默 404 最难查）
+for path in /api/me /static/repo.js /static/offline_core.js /static/offline_store.js /static/app.js /static/style.css; do
+  code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL$path")
+  if [ "$code" = "200" ]; then
+    echo "  ✓ $path → 200"
+  else
+    echo "  ✗ $path → $code" >&2
+    failed=1
+  fi
+done
+echo "  备份：${BACKUP_DB:-无（首次部署）}${BACKUP_FILES:+ · $BACKUP_FILES}"
+if [ "$failed" != "0" ]; then
+  echo "部署后校验未通过：代码已同步但服务不可信，请先排查再重试；回滚可用上面的备份。" >&2
+  exit 1
+fi
+echo "部署完成并通过校验"

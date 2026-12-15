@@ -2,10 +2,12 @@ import io
 import json
 import math
 import os
+import re
 import sqlite3
 import tempfile
+import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from xml.etree.ElementTree import Element, SubElement, tostring
 
@@ -34,6 +36,7 @@ def _local_module(_name):
     return _sys.modules[_full]
 
 auth = _local_module("auth")
+audit = _local_module("audit")
 _calc = _local_module("calculations")
 _pp = _local_module("param_parser")
 _workbook = _local_module("workbook")
@@ -86,6 +89,8 @@ CREATE TABLE IF NOT EXISTS plots (
     survey_json TEXT NOT NULL DEFAULT '{}',
     track_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    client_uuid TEXT NOT NULL DEFAULT '',
     UNIQUE(subcompartment_id, plot_no)
 );
 CREATE TABLE IF NOT EXISTS photos (
@@ -97,21 +102,36 @@ CREATE TABLE IF NOT EXISTS photos (
     compressed_size INTEGER NOT NULL,
     created_at TEXT NOT NULL
 );
+-- 离线回放幂等记录（v1.9）：同一条 client_mutation_id 重试时直接回原响应，
+-- 不再执行写库/冲突判定/审计（响应丢失后的重试不会变成 409 或重复样地）。
+CREATE TABLE IF NOT EXISTS client_mutations (
+    mutation_id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    status INTEGER NOT NULL DEFAULT 200,
+    response_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
 """
 
 MIGRATIONS = (
     ("projects", "uploader", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "params_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("projects", "is_active", "INTEGER NOT NULL DEFAULT 1"),
+    ("projects", "revision", "INTEGER NOT NULL DEFAULT 1"),
     ("photos", "plot_id", "INTEGER"),
     # v1.7 树种槽位：固定 3 个槽，空槽用 null（用户可只用 2 个树种）
     ("subcompartments", "slots_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("subcompartments", "revision", "INTEGER NOT NULL DEFAULT 1"),
+    ("plots", "revision", "INTEGER NOT NULL DEFAULT 1"),
+    # v1.9 离线新增样地：客户端生成的稳定键，重放/多设备重试不会建出两块样地
+    ("plots", "client_uuid", "TEXT NOT NULL DEFAULT ''"),
 )
 
 # 静态资源版本：每次发版递增，模板把它拼到 ?v= 上。
 # 原因：Capacitor WebView 会把 app.js 缓存到本地，HTML 改了但 JS 还是旧的 →
 # 旧页面继续 POST 已删除的 /api/login，拿到 404 HTML 就报 "is not valid JSON"。
-ASSET_VERSION = "v1.8.11"
+ASSET_VERSION = "v1.9.0"
 
 
 def parse_blob(filename, blob):
@@ -218,14 +238,57 @@ def create_app(prefix="", test_config=None):
         if db is not None:
             db.close()
 
+    def _retry_locked(fn, what):
+        """启动期建表/加列：多个 gunicorn worker 同时启动会抢 SQLite 写锁，
+        后到的直接抛 "database is locked" → 整个网关起不来。这里重试几次。"""
+        for attempt in range(5):
+            try:
+                return fn()
+            except sqlite3.OperationalError as exc:
+                if attempt == 4 or "locked" not in str(exc).lower():
+                    raise
+                wait = 0.5 * (attempt + 1)
+                app.logger.warning("%s 遇到写锁，%.1f 秒后重试：%s", what, wait, exc)
+                time.sleep(wait)
+
     def init_db():
         db = get_db()
-        db.executescript(SCHEMA)
-        for table, column, ddl in MIGRATIONS:
-            columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
-            if column not in columns:
-                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
-        db.commit()
+
+        def create_schema():
+            db.executescript(SCHEMA)
+            for table, column, ddl in MIGRATIONS:
+                columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                if column not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            db.commit()
+
+        _retry_locked(create_schema, "初始化数据库结构")
+        # 操作日志是尽力而为：建表失败只告警，应用照常启动（log_event 自己吞 sqlite3.Error）
+        try:
+            db.executescript(audit.SCHEMA)
+        except sqlite3.DatabaseError as exc:
+            app.logger.warning("创建 audit_log 失败，本次启动不记操作日志：%s", exc)
+        # 同一 client_uuid 只能对应一块样地（空串是老数据/旧客户端，不参与唯一约束）
+        try:
+            _retry_locked(lambda: db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_plots_client_uuid"
+                " ON plots(client_uuid) WHERE client_uuid <> ''"
+            ), "创建 plots.client_uuid 唯一索引")
+            db.commit()
+        except sqlite3.DatabaseError as exc:
+            app.logger.warning("创建 plots.client_uuid 唯一索引失败：%s", exc)
+        # 幂等记录只用于「响应丢了重试」，离线端最长离线 14 天（OFFLINE_TTL_MS），
+        # 超过的不会再被重放，留着只会让库无限长大。每次启动限量清一批，避免大表卡启动。
+        try:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
+            with db:
+                db.execute(
+                    "DELETE FROM client_mutations WHERE rowid IN ("
+                    " SELECT rowid FROM client_mutations WHERE created_at < ? LIMIT 5000)",
+                    (cutoff,),
+                )
+        except sqlite3.DatabaseError as exc:
+            app.logger.warning("清理 client_mutations 失败：%s", exc)
         # v1.8 并发写加固：WAL 下读不阻塞写，配合 busy_timeout 才能撑住多人同时保存。
         # journal_mode 是库级持久属性，设一次后一直生效；失败（只读盘/网络盘）只告警，
         # 不能因为这一步让应用起不来。注意 WAL 会产生 survey.sqlite3-wal/-shm，
@@ -273,6 +336,221 @@ def create_app(prefix="", test_config=None):
     with app.app_context():
         init_db()
         ensure_plots(get_db())
+
+    # ── 离线同步 & 操作日志（v1.9）──────────────────────────────
+    MUTATION_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
+
+    def rev_of(row):
+        try:
+            return int(row["revision"] or 1) if "revision" in row.keys() else 1
+        except (TypeError, ValueError, IndexError):
+            return 1
+
+    def client_meta():
+        """请求头里的离线同步元数据；老客户端不传就是全空，行为与 v1.8 一致。"""
+        cached = getattr(g, "_client_meta", None)
+        if cached is not None:
+            return cached
+        headers = request.headers
+
+        def clean(name, limit):
+            return (headers.get(name) or "").strip()[:limit]
+
+        mutation_id = clean("X-Client-Mutation-Id", 80)
+        if mutation_id and not MUTATION_RE.match(mutation_id):
+            raise WorkbookError("X-Client-Mutation-Id 格式不正确（仅允许字母数字和 _ . : -，最长 80）")
+        meta = {
+            "mutation_id": mutation_id,
+            "client_at": clean("X-Client-At", 40),
+            "device_id": clean("X-Device-Id", 64),
+            "client_version": clean("X-Client-Version", 40),
+            "offline": clean("X-Client-Offline", 8).lower() in ("1", "true", "yes"),
+        }
+        g._client_meta = meta
+        return meta
+
+    def base_revision():
+        """可选乐观锁：客户端带 X-Base-Revision 才检查；不带维持旧的最后写入胜。"""
+        raw = (request.headers.get("X-Base-Revision") or "").strip()
+        if not raw:
+            return None
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            raise WorkbookError("X-Base-Revision 必须是正整数") from exc
+        if value < 1:
+            raise WorkbookError("X-Base-Revision 必须是正整数")
+        return value
+
+    def conflict_response(action, server, revision, message, extra=None):
+        payload = {
+            "error": message, "conflict": True, "action": action,
+            "server": server, "revision": revision,
+        }
+        if extra:
+            payload.update(extra)
+        return jsonify(payload), 409
+
+    def stale_response(action, current_revision, server_builder, label, sub_id=None):
+        expected = base_revision()
+        if expected is None:
+            return None
+        current = int(current_revision or 1)
+        if expected == current:
+            return None
+        # 先取服务端实体再取版本：server_builder 里的 sub_detail 首次固化槽位会再 +1，
+        # 先算版本会把「以本机为准」用的 forceBaseRevision 落在旧值上，重提必然二次 409
+        server = server_builder()
+        conflict_revision = current
+        if isinstance(server, dict) and server.get("revision") is not None:
+            conflict_revision = int(server["revision"])
+        extra = revision_info(get_db(), sub_id) if sub_id is not None else {}
+        return conflict_response(
+            action, server, conflict_revision,
+            f"{label}已在服务器上更新（本机 {expected} / 服务器 {conflict_revision}），"
+            "请选择以本机为准或采用服务器版本",
+            extra,
+        )
+
+    def replayed_response(user, action):
+        """同一 mutation_id 重试：直接回上一次成功响应（在冲突判定之前）。
+
+        必须带 action：同一个 mutation_id 跨接口复用时（客户端 bug 或恶意复用），
+        不校验 action 会把上一次的响应当成这一次的结果返回，本次操作静默不执行。
+        """
+        meta = client_meta()
+        if not meta["mutation_id"] or not user:
+            return None
+        row = get_db().execute(
+            "SELECT * FROM client_mutations WHERE mutation_id = ? AND actor = ? AND action = ?",
+            (meta["mutation_id"], user["username"], action),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["response_json"])
+        except (TypeError, ValueError):
+            payload = {"error": "幂等缓存的响应已损坏，请联系管理员"}
+        return jsonify(payload), int(row["status"] or 200)
+
+    # 幂等缓存只留「重放必需」的部分：轨迹响应可达 20000 点（≈1MB），按每 5 个点
+    # 一条 mutation 算，一小时就是几百 MB。客户端回放成功响应时对内容字段做空值保护，
+    # 所以这里丢大字段不影响正确性，只影响「重放时把内容再写回本地」这一便利。
+    MUTATION_KEEP_KEYS = ("plot", "slots", "species", "slot_candidates", "slot_species",
+                          "plots", "idempotent", "ok", "removed")
+    MUTATION_MAX_FIELD = 4000
+
+    def slim_mutation_payload(payload):
+        if not isinstance(payload, dict):
+            return payload
+        kept = {}
+        for key, value in payload.items():
+            if key in MUTATION_KEEP_KEYS:
+                kept[key] = value
+                continue
+            if value is None or isinstance(value, (int, float, bool, str)):
+                kept[key] = value
+                continue
+            try:
+                size = len(json.dumps(value, ensure_ascii=False))
+            except (TypeError, ValueError):
+                size = MUTATION_MAX_FIELD + 1
+            if size <= MUTATION_MAX_FIELD:
+                kept[key] = value
+        if len(kept) != len(payload):
+            kept["truncated"] = True
+        return kept
+
+    def remember_mutation(db, user, action, payload, status=200):
+        meta = client_meta()
+        if not meta["mutation_id"] or not user:
+            return
+        db.execute(
+            "INSERT OR IGNORE INTO client_mutations"
+            " (mutation_id, actor, action, status, response_json, created_at)"
+            " VALUES (?,?,?,?,?,?)",
+            (meta["mutation_id"], user["username"], action, int(status),
+             json.dumps(slim_mutation_payload(payload), ensure_ascii=False),
+             datetime.now(timezone.utc).isoformat()),
+        )
+
+    def log_audit(action, *, user=None, project_id="", sub_id=None, plot_id=None,
+                  target="", detail=None, ok=True, error=""):
+        """操作日志：actor 只认登录态；日志失败只告警，不影响业务写入。"""
+        try:
+            meta = client_meta()
+        except Exception:
+            meta = {}
+        if user is None:
+            try:
+                user = auth.current_user()
+            except Exception:
+                user = None
+        actor = user if isinstance(user, dict) else {}
+        # XFF 第一跳是客户端可以随手伪造的（网关会在后面追加它看到的来源），
+        # 取最后一跳才是网关记录的真实来源，否则日志里的 ip 没有追溯价值
+        hops = [item.strip() for item in (request.headers.get("X-Forwarded-For") or "").split(",")
+                if item.strip()]
+        forwarded = hops[-1] if hops else ""
+        saved = audit.log_event(
+            get_db(),
+            actor=actor.get("username", ""),
+            role=actor.get("role", ""),
+            action=action,
+            project_id=project_id or "",
+            sub_id=sub_id,
+            plot_id=plot_id,
+            target=target or "",
+            detail=detail or {},
+            client_mutation_id=meta.get("mutation_id", ""),
+            client_at=meta.get("client_at", ""),
+            device_id=meta.get("device_id", ""),
+            client_version=meta.get("client_version", ""),
+            source="offline-replay" if meta.get("offline") else "online",
+            ip=forwarded or request.remote_addr or "",
+            user_agent=request.headers.get("User-Agent", ""),
+            ok=ok,
+            error=error,
+        )
+        if not saved:
+            app.logger.warning("写操作日志失败：%s（不影响本次业务写入）", action)
+
+    def project_id_of_sub(db, sub_id):
+        row = db.execute(
+            "SELECT project_id FROM subcompartments WHERE id = ?", (sub_id,)
+        ).fetchone()
+        return row["project_id"] if row else ""
+
+    def bump_plot(db, plot_id, sub_id):
+        db.execute(
+            "UPDATE plots SET revision = COALESCE(revision, 1) + 1 WHERE id = ?", (plot_id,))
+        bump_sub(db, sub_id)
+
+    def bump_sub(db, sub_id):
+        """只加小班版本；**不加项目版本**。
+
+        项目版本是「结构版本」（管理员上传/覆盖/隐藏/恢复才 +1），客户端只在它变化时
+        整包重下快照。v1.9.0 初版让每次保存都 +1，结果是任何人的一次保存都会让所有
+        设备在下次打开项目时重下整包（1172 小班 ≈ 19MB），并触发上千次写事务。
+        内容级改动由 sub/plot 版本 + 409 冲突检测负责。
+        """
+        db.execute(
+            "UPDATE subcompartments SET revision = COALESCE(revision, 1) + 1 WHERE id = ?",
+            (sub_id,),
+        )
+
+    def revision_info(db, sub_id):
+        """写成功响应带回最新 sub/project revision：客户端据此更新本地版本，
+        后续离线操作（尤其 slots 的 base_revision 是 sub 级）不会与自己刚同步的写入冲突。"""
+        sub = db.execute("SELECT revision FROM subcompartments WHERE id = ?", (sub_id,)).fetchone()
+        proj = db.execute(
+            "SELECT p.revision FROM projects p JOIN subcompartments s ON s.project_id = p.id"
+            " WHERE s.id = ?", (sub_id,),
+        ).fetchone()
+        return {
+            "sub_revision": sub["revision"] if sub else None,
+            "project_revision": proj["revision"] if proj else None,
+        }
 
     # ── 序列化 ────────────────────────────────────────────────
     def load_json(text, label, default=None):
@@ -323,6 +601,8 @@ def create_app(prefix="", test_config=None):
             "params": params_of(row),
             # 软删除（C25）：0 = 已隐藏，源文件与小班数据都还在，后台可恢复
             "is_active": row["is_active"] if "is_active" in row.keys() else 1,
+            # 离线同步版本（v1.9）：项目内容/参数/小班集合每次变化 +1
+            "revision": rev_of(row),
         }
 
     def photo_json(photo):
@@ -368,6 +648,9 @@ def create_app(prefix="", test_config=None):
             "track_distance": haversine_distance(track),
             "photos": [photo_json(photo) for photo in photos],
             "photo_count": len(photos),
+            # 离线同步（v1.9）：服务端每次改写此样地 +1；client_uuid = 离线新增样地的幂等键
+            "revision": rev_of(row),
+            "client_uuid": (row["client_uuid"] if "client_uuid" in row.keys() else "") or "",
         }
         if schema is not None:
             payload["summary"] = calculate_summary(survey, schema, visible or [], area)
@@ -420,7 +703,9 @@ def create_app(prefix="", test_config=None):
                 names.append(name)
         return names
 
-    def sub_detail(row):
+    def sub_detail(row, defer_write=False):
+        """小班详情。defer_write=True 时槽位固化不自己提交，由调用方的事务统一提交
+        （整包快照要固化上千个小班，逐个提交就是上千次写事务）。"""
         label = f"小班 id={row['id']}（源表第 {row['source_row']} 行）"
         schema = load_json(row["schema_json"], f"{label}的项目结构")
         all_species = survey_species(load_json(row["species_json"], f"{label}的树种组成"),
@@ -458,12 +743,21 @@ def create_app(prefix="", test_config=None):
                        for v in (rows or {}).values()):
                     filled.add(name)
         slots = normalize_slots(stored, default_order, candidates, filled, SLOT_COUNT)
+        detail_revision = rev_of(row)
         if slots != stored:
             # 首次打开就把 3 个槽位固化：之后列由槽位决定，不随录入变化（C23）
+            # 版本用 SQL 原子自增后回读：读-改-写绝对值在并发下会丢掉别人的版本号，
+            # 之后的 X-Base-Revision 就漏检冲突（静默覆盖）
             db = get_db()
-            with db:
-                db.execute("UPDATE subcompartments SET slots_json = ? WHERE id = ?",
-                           (json.dumps(slots, ensure_ascii=False), row["id"]))
+            db.execute(
+                "UPDATE subcompartments SET slots_json = ?, revision = revision + 1 WHERE id = ?",
+                (json.dumps(slots, ensure_ascii=False), row["id"]),
+            )
+            if not defer_write:
+                db.commit()
+            detail_revision = rev_of(db.execute(
+                "SELECT revision FROM subcompartments WHERE id = ?", (row["id"],)
+            ).fetchone())
         visible = [name for name in slots if name]
         by_name = {item["name"]: item for item in all_species}
         for name in candidates:      # 旧数据补进来的树种没有组成系数，按普通列显示
@@ -481,6 +775,7 @@ def create_app(prefix="", test_config=None):
             "project_id": row["project_id"],
             "project_filename": row["project_filename"],
             "source_row": row["source_row"],
+            "revision": detail_revision,
             "data": data,
             "fields": fields,
             "uid": uid_text(data.get(id_column)) or uid_text(fields.get("number")),
@@ -488,6 +783,8 @@ def create_app(prefix="", test_config=None):
             # v1.7 固定 3 个树种槽位（含 null 空槽）+ 下拉候选（= 参数「调查树种」全集）
             "slots": slots,
             "slot_candidates": candidates,
+            # 槽位候选的系数元数据：离线改槽位时前端据此重排 species（v1.9）
+            "slot_species": [by_name[name] for name in candidates if name in by_name],
             "schema": schema,
             "params": params_of(row),
             "plots": plots,
@@ -566,6 +863,32 @@ def create_app(prefix="", test_config=None):
     def upload_gone():
         return jsonify(error="上传已迁移到管理员后台 /admin/，请让管理员操作"), 403
 
+    def project_detail_payload(db, project):
+        rows = db.execute(
+            "SELECT * FROM subcompartments WHERE project_id = ? ORDER BY source_row",
+            (project["id"],),
+        ).fetchall()
+        # 列表页要显示每个小班已填的样地号，一次查全项目再分组，避免 684 次子查询
+        grouped = {}
+        for plot in db.execute("""
+            SELECT p.id, p.subcompartment_id, p.plot_no, p.survey_json
+            FROM plots p JOIN subcompartments s ON s.id = p.subcompartment_id
+            WHERE s.project_id = ? ORDER BY p.subcompartment_id, p.id
+        """, (project["id"],)).fetchall():
+            grouped.setdefault(plot["subcompartment_id"], []).append({
+                "id": plot["id"],
+                "plot_no": plot["plot_no"],
+                "has_survey": survey_filled(load_json(
+                    plot["survey_json"],
+                    f"样地 id={plot['id']}（{plot['plot_no']} 号）的调查数据", {})),
+            })
+        result = project_json(project)
+        id_column = params_of(project).get("唯一ID列") or "小班号"
+        result["subcompartments"] = [
+            sub_summary(row, grouped.get(row["id"], []), id_column) for row in rows
+        ]
+        return result, rows
+
     @bp.get("/api/projects/<project_id>")
     @auth.login_required
     def project_detail(project_id):
@@ -577,28 +900,73 @@ def create_app(prefix="", test_config=None):
         ).fetchone()
         if project is None:
             raise WorkbookError("项目不存在")
-        rows = db.execute(
-            "SELECT * FROM subcompartments WHERE project_id = ? ORDER BY source_row", (project_id,)
-        ).fetchall()
-        # 列表页要显示每个小班已填的样地号，一次查全项目再分组，避免 684 次子查询
-        grouped = {}
-        for plot in db.execute("""
-            SELECT p.id, p.subcompartment_id, p.plot_no, p.survey_json
-            FROM plots p JOIN subcompartments s ON s.id = p.subcompartment_id
-            WHERE s.project_id = ? ORDER BY p.subcompartment_id, p.id
-        """, (project_id,)).fetchall():
-            grouped.setdefault(plot["subcompartment_id"], []).append({
-                "id": plot["id"],
-                "plot_no": plot["plot_no"],
-                "has_survey": survey_filled(load_json(
-                    plot["survey_json"],
-                    f"样地 id={plot['id']}（{plot['plot_no']} 号）的调查数据", {})),
-            })
-        result = project_json(project)
-        id_column = params_of(project).get("唯一ID列") or "小班号"
-        result["subcompartments"] = [sub_summary(row, grouped.get(row["id"], []), id_column)
-                                     for row in rows]
+        result, _rows = project_detail_payload(db, project)
         return jsonify(result)
+
+    @bp.get("/api/sync/manifest")
+    @auth.login_required
+    def sync_manifest():
+        """离线客户端轻量对账：只回项目 id/filename/revision，不拉正文。"""
+        rows = get_db().execute(
+            "SELECT * FROM projects WHERE COALESCE(is_active, 1)=1 ORDER BY uploaded_at DESC"
+        ).fetchall()
+        return jsonify(
+            server_version=ASSET_VERSION,
+            projects=[{
+                "id": row["id"],
+                "filename": row["filename"],
+                "uploaded_at": row["uploaded_at"],
+                "revision": rev_of(row),
+            } for row in rows],
+        )
+
+    @bp.get("/api/projects/<project_id>/snapshot")
+    @auth.login_required
+    def project_snapshot(project_id):
+        """整项目离线快照（v1.9）：一次取项目 + schema + 全部小班详情。
+
+        详情里的 schema/params 提到顶层一份，避免 1172 个小班重复携带；
+        客户端按项目存一份并给每个小班补回 schema/params 后与 GET 详情等价。
+        已隐藏项目按不存在处理（C25）。
+        """
+        db = get_db()
+        project = db.execute(
+            "SELECT * FROM projects WHERE id = ? AND COALESCE(is_active, 1) = 1", (project_id,)
+        ).fetchone()
+        if project is None:
+            raise WorkbookError("项目不存在")
+        payload, rows = project_detail_payload(db, project)
+        schema = load_json(project["schema_json"], f"项目「{project['filename']}」的结构")
+        params = params_of(project)
+        # 旧页面兼容字段（plot/survey/summary/track/photos）与 plots[0] 完全重复，
+        # 离线端和 App 都不读它们，却让整包体积翻倍（实测 19MB → 7MB）
+        legacy_keys = ("plot", "survey", "summary", "track", "track_distance", "photos")
+        details = []
+        # 首次固化槽位是写操作：1172 个小班逐个提交就是 1172 次写事务，
+        # 合成一个事务由 with db 统一提交（已固化的项目这段只有读，不占写锁）
+        with db:
+            for row in rows:
+                detail = sub_detail(get_subcompartment(row["id"]), defer_write=True)
+                for key in legacy_keys:
+                    detail.pop(key, None)
+                detail.pop("schema", None)
+                detail.pop("params", None)
+                details.append(detail)
+        user = auth.current_user()
+        log_audit(
+            "project.snapshot", user=user, project_id=project_id,
+            target=project["filename"],
+            detail={"subcompartments": len(details), "revision": rev_of(project)},
+        )
+        return jsonify({
+            "project": payload,
+            "schema": schema,
+            "params": params,
+            "details": details,
+            "revision": rev_of(project),
+            "server_version": ASSET_VERSION,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+        })
 
     @bp.get("/api/projects/<project_id>/export.xlsx")
     @auth.login_required
@@ -655,6 +1023,10 @@ def create_app(prefix="", test_config=None):
         stem = Path(project["filename"]).stem or "样地"
         name = f"{stem}_样地明细_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
         app.logger.info("导出项目 %s：%s 张 sheet", project_id, sheet_count)
+        log_audit(
+            "project.export", user=auth.current_user(), project_id=project_id,
+            target=project["filename"], detail={"sheets": sheet_count},
+        )
         return send_file(
             buffer, as_attachment=True, download_name=name,
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -777,17 +1149,47 @@ def create_app(prefix="", test_config=None):
         return survey, calculate_summary(survey, schema, visible, area)
 
     def store_plot_survey(sub_id, plot_id):
+        user = auth.current_user()
         row = get_subcompartment(sub_id)
-        get_plot(sub_id, plot_id)
+        plot = get_plot(sub_id, plot_id)
+        # 幂等重放放在存在性校验之后：否则同一个 mutation_id 换个样地重放，
+        # 会把上一个样地的响应当成本次结果返回，这次保存静默不落库
+        replayed = replayed_response(user, "survey.save")
+        if replayed is not None:
+            return replayed
+        stale = stale_response(
+            "survey.save", rev_of(plot),
+            lambda: plot_payload(row, get_plot(sub_id, plot_id)),
+            f"样地「{plot['plot_no']}」",
+            sub_id=sub_id,
+        )
+        if stale is not None:
+            return stale
         survey, summary = clean_survey(request.get_json(silent=True), row)
         db = get_db()
         with db:
+            # 版本用 SQL 原子自增后回读：读-改-写绝对值在并发下会让两个写入都落到同一个
+            # 版本号上，之后的 X-Base-Revision 就漏检冲突（静默覆盖别人的数据）
             db.execute(
-                "UPDATE plots SET survey_json = ? WHERE id = ?",
+                "UPDATE plots SET survey_json = ?, revision = revision + 1 WHERE id = ?",
                 (json.dumps(survey, ensure_ascii=False), plot_id),
             )
-        return jsonify({"plot_id": plot_id, "survey": survey, "summary": summary,
-                        "has_survey": survey_filled(survey)})
+            new_revision = rev_of(get_plot(sub_id, plot_id))
+            bump_sub(db, sub_id)
+            result = {"plot_id": plot_id, "survey": survey, "summary": summary,
+                      "has_survey": survey_filled(survey), "revision": new_revision}
+            result.update(revision_info(db, sub_id))
+            remember_mutation(db, user, "survey.save", result)
+        fields = load_json(row["fields_json"], f"小班 id={row['id']} 的基础数据", {})
+        log_audit(
+            "survey.save", user=user, project_id=row["project_id"], sub_id=sub_id,
+            plot_id=plot_id, target=f"{fields.get('number') or row['id']} / 样地 {plot['plot_no']}",
+            detail={"has_survey": result["has_survey"],
+                    "plot_count": summary.get("plot_count"),
+                    "cut_count": summary.get("cut_count"),
+                    "total_volume": summary.get("total_volume")},
+        )
+        return jsonify(result)
 
     def store_plot_photo(sub_id, plot_id):
         get_subcompartment(sub_id)
@@ -812,14 +1214,22 @@ def create_app(prefix="", test_config=None):
 
         def insert_photo():
             with db:
-                return db.execute(
+                cursor = db.execute(
                     "INSERT INTO photos (subcompartment_id, plot_id, filename, original_size,"
                     " compressed_size, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                     (sub_id, plot_id, filename, original_size, len(content), created_at),
                 )
+                # 照片挂在样地下：不同步版本的话，别的设备本地缓存的详情永远刷不出新照片
+                bump_plot(db, plot_id, sub_id)
+                return cursor
 
         # 写库失败要撤掉刚落盘的文件：库里没这条记录，删样地时也清不到它（v1.8）
         cursor = discard_on_error(path, insert_photo)
+        log_audit(
+            "photo.upload", user=auth.current_user(),
+            project_id=project_id_of_sub(db, sub_id), sub_id=sub_id, plot_id=plot_id,
+            target=f"样地 id={plot_id}", detail={"size": len(content), "photo_id": cursor.lastrowid},
+        )
         return jsonify({"photo": {
             "id": cursor.lastrowid,
             "url": f"photos/{cursor.lastrowid}",
@@ -852,19 +1262,43 @@ def create_app(prefix="", test_config=None):
         return cleaned
 
     def store_plot_track(sub_id, plot_id):
+        user = auth.current_user()
         row = get_subcompartment(sub_id)
-        get_plot(sub_id, plot_id)
+        plot = get_plot(sub_id, plot_id)
+        replayed = replayed_response(user, "track.save")
+        if replayed is not None:
+            return replayed
         if not params_of(row)["has_track"]:
             raise WorkbookError("该项目已在「程序参数」中关闭轨迹功能")
+        stale = stale_response(
+            "track.save", rev_of(plot),
+            lambda: plot_payload(row, get_plot(sub_id, plot_id)),
+            f"样地「{plot['plot_no']}」",
+            sub_id=sub_id,
+        )
+        if stale is not None:
+            return stale
         cleaned = clean_track_points(request.get_json(silent=True))
+        distance = haversine_distance(cleaned)
         db = get_db()
         with db:
             db.execute(
-                "UPDATE plots SET track_json = ? WHERE id = ?",
+                "UPDATE plots SET track_json = ?, revision = revision + 1 WHERE id = ?",
                 (json.dumps(cleaned), plot_id),
             )
-        return jsonify({"plot_id": plot_id, "points": cleaned,
-                        "distance": haversine_distance(cleaned)})
+            new_revision = rev_of(get_plot(sub_id, plot_id))
+            bump_sub(db, sub_id)
+            result = {"plot_id": plot_id, "points": cleaned,
+                      "distance": distance, "revision": new_revision}
+            result.update(revision_info(db, sub_id))
+            remember_mutation(db, user, "track.save", result)
+        fields = load_json(row["fields_json"], f"小班 id={row['id']} 的基础数据", {})
+        log_audit(
+            "track.save", user=user, project_id=row["project_id"], sub_id=sub_id,
+            plot_id=plot_id, target=f"{fields.get('number') or row['id']} / 样地 {plot['plot_no']}",
+            detail={"points": len(cleaned), "distance": round(distance, 2)},
+        )
+        return jsonify(result)
 
     def plot_gpx(sub_id, plot_id):
         row = get_subcompartment(sub_id)
@@ -896,42 +1330,121 @@ def create_app(prefix="", test_config=None):
     @bp.post("/api/subcompartments/<int:sub_id>/plots")
     @auth.login_required
     def add_plot(sub_id):
+        user = auth.current_user()
         row = get_subcompartment(sub_id)
+        replayed = replayed_response(user, "plot.add")
+        if replayed is not None:
+            return replayed
         payload = request.get_json(silent=True) or {}
         if not isinstance(payload, dict):
             payload = {}
-        plot_no = clean_plot_no(payload.get("plot_no") or next_plot_no(sub_id))
+        raw_uuid = payload.get("client_uuid")
+        if raw_uuid in (None, ""):
+            client_uuid = ""
+        else:
+            client_uuid = str(raw_uuid).strip()
+            if not MUTATION_RE.match(client_uuid):
+                raise WorkbookError("client_uuid 格式不正确（仅允许字母数字和 _ . : -，最长 80）")
         db = get_db()
+        if client_uuid:
+            existing = db.execute(
+                "SELECT * FROM plots WHERE client_uuid = ?", (client_uuid,)
+            ).fetchone()
+            if existing is not None:
+                if existing["subcompartment_id"] != sub_id:
+                    raise WorkbookError("client_uuid 已被其他小班的样地占用")
+                # 幂等：同一条新增重放（或响应丢失后重试）返回同一块样地
+                return jsonify({"plot": plot_payload(row, existing), "idempotent": True})
+        plot_no = clean_plot_no(payload.get("plot_no") or next_plot_no(sub_id))
         try:
             with db:
                 cursor = db.execute(
-                    "INSERT INTO plots (subcompartment_id, plot_no, created_at) VALUES (?,?,?)",
-                    (sub_id, plot_no, datetime.now(timezone.utc).isoformat()),
+                    "INSERT INTO plots (subcompartment_id, plot_no, created_at, revision, client_uuid)"
+                    " VALUES (?,?,?,1,?)",
+                    (sub_id, plot_no, datetime.now(timezone.utc).isoformat(), client_uuid),
                 )
+                new_plot_id = cursor.lastrowid
+                bump_sub(db, sub_id)
+                result = {"plot": plot_payload(row, get_plot(sub_id, new_plot_id))}
+                result.update(revision_info(db, sub_id))
+                remember_mutation(db, user, "plot.add", result, 201)
         except sqlite3.IntegrityError as exc:
+            if client_uuid:
+                existing = db.execute(
+                    "SELECT * FROM plots WHERE client_uuid = ?", (client_uuid,)
+                ).fetchone()
+                if existing is not None and existing["subcompartment_id"] == sub_id:
+                    return jsonify({"plot": plot_payload(row, existing), "idempotent": True})
             raise WorkbookError(f"该小班已有样地号「{plot_no}」，请换一个号") from exc
-        return jsonify({"plot": plot_payload(row, get_plot(sub_id, cursor.lastrowid))}), 201
+        fields = load_json(row["fields_json"], f"小班 id={row['id']} 的基础数据", {})
+        log_audit(
+            "plot.add", user=user, project_id=row["project_id"], sub_id=sub_id,
+            plot_id=result["plot"]["id"],
+            target=f"{fields.get('number') or row['id']} / 样地 {plot_no}",
+            detail={"plot_no": plot_no, "client_uuid": client_uuid},
+        )
+        return jsonify(result), 201
 
     @bp.patch("/api/subcompartments/<int:sub_id>/plots/<int:plot_id>")
     @auth.login_required
     def rename_plot(sub_id, plot_id):
+        user = auth.current_user()
         row = get_subcompartment(sub_id)
-        get_plot(sub_id, plot_id)
+        plot = get_plot(sub_id, plot_id)
+        replayed = replayed_response(user, "plot.rename")
+        if replayed is not None:
+            return replayed
+        stale = stale_response(
+            "plot.rename", rev_of(plot),
+            lambda: plot_payload(row, get_plot(sub_id, plot_id)),
+            f"样地「{plot['plot_no']}」",
+            sub_id=sub_id,
+        )
+        if stale is not None:
+            return stale
         payload = request.get_json(silent=True) or {}
         plot_no = clean_plot_no(payload.get("plot_no") if isinstance(payload, dict) else None)
+        old_no = plot["plot_no"]
         db = get_db()
         try:
             with db:
-                db.execute("UPDATE plots SET plot_no = ? WHERE id = ?", (plot_no, plot_id))
+                db.execute(
+                    "UPDATE plots SET plot_no = ?, revision = revision + 1 WHERE id = ?",
+                    (plot_no, plot_id),
+                )
+                bump_sub(db, sub_id)
+                result = {"plot": plot_payload(row, get_plot(sub_id, plot_id))}
+                result.update(revision_info(db, sub_id))
+                remember_mutation(db, user, "plot.rename", result)
         except sqlite3.IntegrityError as exc:
             raise WorkbookError(f"该小班已有样地号「{plot_no}」，请换一个号") from exc
-        return jsonify({"plot": plot_payload(row, get_plot(sub_id, plot_id))})
+        fields = load_json(row["fields_json"], f"小班 id={row['id']} 的基础数据", {})
+        log_audit(
+            "plot.rename", user=user, project_id=row["project_id"], sub_id=sub_id,
+            plot_id=plot_id, target=f"{fields.get('number') or row['id']} / 样地 {plot_no}",
+            detail={"from": old_no, "to": plot_no},
+        )
+        return jsonify(result)
 
     @bp.delete("/api/subcompartments/<int:sub_id>/plots/<int:plot_id>")
     @auth.login_required
     def delete_plot(sub_id, plot_id):
-        get_subcompartment(sub_id)
+        user = auth.current_user()
+        row = get_subcompartment(sub_id)
+        # 删除后样地已不存在，重放必须排在 get_plot 之前；但仍要小班存在，
+        # 否则同一个 mutation_id 换个小班重放会返回上一次的结果
+        replayed = replayed_response(user, "plot.delete")
+        if replayed is not None:
+            return replayed
         plot = get_plot(sub_id, plot_id)
+        stale = stale_response(
+            "plot.delete", rev_of(plot),
+            lambda: plot_payload(row, plot),
+            f"样地「{plot['plot_no']}」",
+            sub_id=sub_id,
+        )
+        if stale is not None:
+            return stale
         if len(plots_of(sub_id)) <= 1:
             raise WorkbookError("每个小班至少要保留一个样地")
         db = get_db()
@@ -939,18 +1452,40 @@ def create_app(prefix="", test_config=None):
         with db:
             db.execute("DELETE FROM photos WHERE plot_id = ?", (plot_id,))
             db.execute("DELETE FROM plots WHERE id = ?", (plot_id,))
+            bump_sub(db, sub_id)
+            remaining = plots_of(sub_id)
+            result = {"ok": True, "removed": plot["plot_no"],
+                      "plots": [{"id": item["id"], "plot_no": item["plot_no"]}
+                                for item in remaining]}
+            result.update(revision_info(db, sub_id))
+            remember_mutation(db, user, "plot.delete", result)
         for photo in photos:
             (Path(app.config["PHOTO_DIR"]) / photo["filename"]).unlink(missing_ok=True)
-        remaining = plots_of(sub_id)
-        return jsonify({"ok": True, "removed": plot["plot_no"],
-                        "plots": [{"id": item["id"], "plot_no": item["plot_no"]}
-                                  for item in remaining]})
+        fields = load_json(row["fields_json"], f"小班 id={row['id']} 的基础数据", {})
+        log_audit(
+            "plot.delete", user=user, project_id=row["project_id"], sub_id=sub_id,
+            plot_id=plot_id, target=f"{fields.get('number') or row['id']} / 样地 {plot['plot_no']}",
+            detail={"removed": plot["plot_no"], "remaining": len(remaining)},
+        )
+        return jsonify(result)
 
     @bp.put("/api/subcompartments/<int:sub_id>/slots")
     @auth.login_required
     def save_slots(sub_id):
         """v1.7：改调查页的树种槽位（列头下拉）。空槽（null）合法，换出槽位不删数据。"""
+        user = auth.current_user()
         row = get_subcompartment(sub_id)
+        replayed = replayed_response(user, "slots.save")
+        if replayed is not None:
+            return replayed
+        stale = stale_response(
+            "slots.save", rev_of(row),
+            lambda: sub_detail(get_subcompartment(sub_id)),
+            f"小班「{row['id']}」",
+            sub_id=sub_id,
+        )
+        if stale is not None:
+            return stale
         payload = request.get_json(silent=True) or {}
         raw = payload.get("slots")
         label = f"小班 id={row['id']}（源表第 {row['source_row']} 行）"
@@ -983,11 +1518,22 @@ def create_app(prefix="", test_config=None):
             slots.append(name)
         db = get_db()
         with db:
-            db.execute("UPDATE subcompartments SET slots_json = ? WHERE id = ?",
-                       (json.dumps(slots, ensure_ascii=False), row["id"]))
+            db.execute(
+                "UPDATE subcompartments SET slots_json = ?, revision = revision + 1 WHERE id = ?",
+                (json.dumps(slots, ensure_ascii=False), row["id"]),
+            )
+            result = sub_detail(get_subcompartment(sub_id), defer_write=True)
+            result.update(revision_info(db, sub_id))
+            remember_mutation(db, user, "slots.save", result)
+        fields = load_json(row["fields_json"], f"{label}的基础数据", {})
+        log_audit(
+            "slots.save", user=user, project_id=row["project_id"], sub_id=sub_id,
+            target=fields.get("number") or f"小班 {sub_id}",
+            detail={"slots": slots},
+        )
         # 只改显示槽位，不动数据：被换下槽位的树种数据原样留在库里，
         # 统计/导出按槽位过滤；槽位换回来数据还在（换走 ≠ 删除）
-        return jsonify(sub_detail(get_subcompartment(sub_id)))
+        return jsonify(result)
 
     @bp.put("/api/subcompartments/<int:sub_id>/plots/<int:plot_id>/survey")
     @auth.login_required
@@ -1033,7 +1579,13 @@ def create_app(prefix="", test_config=None):
     @bp.get("/photos/<int:photo_id>")
     @auth.login_required
     def photo_file(photo_id):
-        photo = get_db().execute("SELECT * FROM photos WHERE id = ?", (photo_id,)).fetchone()
+        # C25：隐藏项目按「不存在」处理，照片也不能再直链访问
+        photo = get_db().execute("""
+            SELECT ph.* FROM photos ph
+            JOIN subcompartments s ON s.id = ph.subcompartment_id
+            JOIN projects pr ON pr.id = s.project_id
+            WHERE ph.id = ? AND COALESCE(pr.is_active, 1) = 1
+        """, (photo_id,)).fetchone()
         if photo is None:
             raise WorkbookError("照片不存在")
         return send_file(Path(app.config["PHOTO_DIR"]) / photo["filename"], mimetype="image/jpeg")
@@ -1112,6 +1664,11 @@ def create_app(prefix="", test_config=None):
             stored_path,
             lambda: insert_project(filename, stored_name, parsed, user["username"]))
         row = get_db().execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        log_audit(
+            "project.upload", user=user, project_id=project_id, target=filename,
+            detail={"subcompartments": len(parsed["records"]),
+                    "uploader": user["username"]},
+        )
         return jsonify(ok=True, project=project_json(row)), 201
 
     @bp.post("/admin/api/projects/<project_id>/archive")
@@ -1131,8 +1688,15 @@ def create_app(prefix="", test_config=None):
         if confirm != project["filename"]:
             return jsonify(error="确认名称不一致：请照原样输入要隐藏的项目文件名"), 400
         with db:
-            db.execute("UPDATE projects SET is_active=0 WHERE id=?", (project_id,))
+            db.execute(
+                "UPDATE projects SET is_active=0, revision = COALESCE(revision, 1) + 1"
+                " WHERE id=?", (project_id,),
+            )
         row = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        log_audit(
+            "project.archive", user=auth.current_user(), project_id=project_id,
+            target=project["filename"], detail={"is_active": 0},
+        )
         return jsonify(ok=True, project=project_json(row))
 
     @bp.post("/admin/api/projects/<project_id>/restore")
@@ -1144,8 +1708,15 @@ def create_app(prefix="", test_config=None):
         if project is None:
             raise WorkbookError("项目不存在")
         with db:
-            db.execute("UPDATE projects SET is_active=1 WHERE id=?", (project_id,))
+            db.execute(
+                "UPDATE projects SET is_active=1, revision = COALESCE(revision, 1) + 1"
+                " WHERE id=?", (project_id,),
+            )
         row = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        log_audit(
+            "project.restore", user=auth.current_user(), project_id=project_id,
+            target=project["filename"], detail={"is_active": 1},
+        )
         return jsonify(ok=True, project=project_json(row))
 
     # ── 唯一ID列（v1.8.8）：覆盖更新的主键 ───────────────────
@@ -1250,7 +1821,7 @@ def create_app(prefix="", test_config=None):
                     )
             db.execute(
                 "UPDATE projects SET filename=?, stored_path=?, schema_json=?, uploaded_at=?,"
-                " params_json=? WHERE id=?",
+                " params_json=?, revision = COALESCE(revision, 1) + 1 WHERE id=?",
                 (filename, stored_name,
                  json.dumps(parsed["schema"], ensure_ascii=False),
                  datetime.now(timezone.utc).isoformat(),
@@ -1312,6 +1883,12 @@ def create_app(prefix="", test_config=None):
             old_path.unlink(missing_ok=True)
 
         row = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        log_audit(
+            "project.update", user=user, project_id=project_id, target=filename,
+            detail={"backup": backup, "matched": preview["matched"],
+                    "added": preview["added"], "kept_old": preview["kept_old"],
+                    "id_column": preview["id_column"]},
+        )
         return jsonify(ok=True, preview=preview, project=project_json(row), backup=backup)
 
     @bp.get("/admin/api/projects/<project_id>/source")
@@ -1324,7 +1901,34 @@ def create_app(prefix="", test_config=None):
         path = Path(app.config["UPLOAD_DIR"]) / (project["stored_path"] or "")
         if not path.is_file():
             raise WorkbookError("源文件已丢失")
+        log_audit(
+            "project.source", user=auth.current_user(), project_id=project_id,
+            target=project["filename"], detail={"size": path.stat().st_size},
+        )
         return send_file(path, as_attachment=True, download_name=project["filename"])
+
+    # ── 操作日志查询（v1.9，仅管理员）────────────────────────
+    @bp.get("/admin/api/audit-logs")
+    @auth.admin_required
+    def admin_audit_logs():
+        try:
+            limit = int(request.args.get("limit", 100))
+        except (TypeError, ValueError):
+            limit = 100
+        before_raw = request.args.get("before_id")
+        try:
+            before_id = int(before_raw) if before_raw else None
+        except (TypeError, ValueError):
+            before_id = None
+        logs = audit.query_logs(
+            get_db(),
+            limit=max(1, min(500, limit)),
+            actor=(request.args.get("actor") or "").strip(),
+            project_id=(request.args.get("project_id") or "").strip(),
+            action=(request.args.get("action") or "").strip(),
+            before_id=before_id,
+        )
+        return jsonify(logs=logs, limit=limit)
 
     # ── 错误处理 ──────────────────────────────────────────────
     @app.errorhandler(WorkbookError)

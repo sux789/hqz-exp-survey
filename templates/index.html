@@ -5,7 +5,21 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#24543b">
   <meta name="exp-base" content="{{ base }}">
+  <meta name="exp-version" content="{{ asset_version }}">
   <title>中幼林抚育调查</title>
+  <script>
+    // APK 内置离线页面（v1.9）：远程登录成功页带 from_app=1 → 跳回本地页面继续用
+    // （Cookie 已存在 WebView CookieManager，CapacitorHttp 发 API 请求会自动携带）
+    (function () {
+      try {
+        if (new URLSearchParams(location.search).get('from_app') !== '1') return;
+        if (!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function'
+          && window.Capacitor.isNativePlatform())) return;
+        if (location.protocol === 'https:' && location.hostname === 'localhost') return;
+        location.replace('https://localhost/index.html');
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="{{ url_for('static', filename='vendor/leaflet.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=asset_version) }}">
 </head>
@@ -18,16 +32,25 @@
     </div>
     <span class="spacer"></span>
     <span id="saveStatus" class="save-status hidden"></span>
+    <button id="syncBadge" class="sync-badge hidden" type="button" title="点击立即同步"></button>
     <span id="currentUser" class="current-user hidden"></span>
     <a id="adminLink" class="top-link hidden" href="admin/">管理</a>
     <button id="logoutButton" class="top-link hidden" type="button">退出</button>
   </header>
+  <div id="offlineBar" class="offline-bar hidden" role="status">
+    <span id="offlineText"></span>
+    <button id="syncNow" class="button secondary small hidden" type="button">立即同步</button>
+    <button id="discardFailed" class="button secondary small hidden" type="button">放弃这项</button>
+  </div>
 
   <main>
     <section id="projectsView" class="page narrow">
       <div class="page-heading">
         <div><p class="eyebrow">FIELD SURVEY</p><h1>调查项目</h1><p>选择已下发的调查设计总表，开始样地调查。</p></div>
-        <span class="count-badge" id="projectCount">0 个项目</span>
+        <div class="heading-actions">
+          <button id="prefetchAll" class="button secondary" type="button" title="联网时把所有项目的详情一次下载到本机，断网也能查看与录入">下载离线数据</button>
+          <span class="count-badge" id="projectCount">0 个项目</span>
+        </div>
       </div>
       <div id="adminTip" class="notice-card hidden">
         调查项目由管理员统一上传与更新，如需新增或覆盖文件请到 <a href="admin/">管理后台</a>。
@@ -129,6 +152,13 @@
       <h1>需要登录</h1>
       <p>本应用使用森林门户统一账号，请登录后继续。</p>
       <a id="loginLink" class="button primary wide" href="/forest/login">去登录</a>
+      <div id="appDownload" class="login-download">
+        <strong>手机 App（可离线调查）</strong>
+        <p>外业现场常没信号：装 App 后先「下载离线数据」，断网也能查看与录入，联网自动同步。</p>
+        <a id="appDownloadLink" class="button secondary wide" href="https://www.pgyer.com/fuyudiaocha" target="_blank" rel="noopener">下载安卓 App</a>
+        <p class="login-url">下载地址：https://www.pgyer.com/fuyudiaocha</p>
+      </div>
+      <p id="repoMissing" class="login-note hidden">本机存储组件加载失败：页面无法保存数据，请刷新重试或改用手机 App。</p>
     </div>
   </div>
 
@@ -137,6 +167,9 @@
   <script src="{{ url_for('static', filename='vendor/piexif.js', v=asset_version) }}"></script>
   <script src="{{ url_for('static', filename='photo_exif.js', v=asset_version) }}"></script>
   <script src="{{ url_for('static', filename='photo_tpl.js', v=asset_version) }}"></script>
+  <script src="{{ url_for('static', filename='offline_core.js', v=asset_version) }}"></script>
+  <script src="{{ url_for('static', filename='offline_store.js', v=asset_version) }}"></script>
+  <script src="{{ url_for('static', filename='repo.js', v=asset_version) }}"></script>
   <script src="{{ url_for('static', filename='app.js', v=asset_version) }}"></script>
 </body>
 </html>
