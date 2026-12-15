@@ -373,13 +373,13 @@ class WorkbookTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "林班参数.xlsx"
             path.write_bytes(workbook_with_params([
-                ["目录", "{{项目名称}}/{{林班号}}_{{小班号}}", "模板", "", "", ""],
-                ["相片文件名", "{{项目名称}}_林班{{林班号}}小班{{小班号}}", "模板", "", "", ""],
+                ["目录", "{{项目名称}}/{{乡镇}}-{{村}}-{{林班号}}-{{小班号}}", "模板", "", "", ""],
+                ["相片文件名", "{{乡镇}}-{{村}}-{{林班号}}-{{小班号}}_样地{{样地号}}", "模板", "", "", ""],
                 ["水印内容", "项目名称;林班;小班;时间;坐标", "列表", "", "", ""],
             ]))
             params = parse_workbook(path)["params"]
-        self.assertEqual(params["目录"], "{{项目名称}}/{{林班号}}_{{小班号}}")
-        self.assertEqual(params["相片文件名"], "{{项目名称}}_林班{{林班号}}小班{{小班号}}")
+        self.assertEqual(params["目录"], "{{项目名称}}/{{乡镇}}-{{村}}-{{林班号}}-{{小班号}}")
+        self.assertEqual(params["相片文件名"], "{{乡镇}}-{{村}}-{{林班号}}-{{小班号}}_样地{{样地号}}")
         self.assertEqual(params["水印内容"], ["项目名称", "林班", "小班", "时间", "坐标"])
 
     def test_param_sheet_rejects_bad_photo_templates(self):
@@ -874,7 +874,7 @@ class ApiTests(unittest.TestCase):
         self.assertIn(".xlsx", response.headers["Content-Disposition"])
         wb = load_workbook(io.BytesIO(response.data))
         self.assertEqual(len(wb.sheetnames), 684)      # 每个小班默认一块样地 → 684 张 sheet
-        self.assertEqual(wb.sheetnames[0], "XP-01-1")  # sheet 名 = 小班号-样地号
+        self.assertEqual(wb.sheetnames[0], "平甸乡-弥勒村-XP-01-1")  # 乡镇-村-林班号-小班号-样地号
         response.close()
 
     def test_project_uses_original_filename(self):
@@ -1285,7 +1285,14 @@ class ApiTests(unittest.TestCase):
         detail = self.client.get(f"/api/subcompartments/{rows[0]['id']}").get_json()
         self.assertEqual(detail["fields"]["compartment"], 22)
         self.assertEqual(detail["params"]["水印内容"], ["项目名称", "林班", "小班", "时间", "坐标"])
-        self.assertEqual(detail["params"]["目录"], "{{项目名称}}/{{林班号}}_{{小班号}}")
+        self.assertEqual(detail["params"]["目录"], "{{项目名称}}/{{乡镇}}-{{村}}-{{林班号}}-{{小班号}}")
+        self.assertEqual(detail["params"]["相片文件名"],
+                         "{{乡镇}}-{{村}}-{{林班号}}-{{小班号}}_样地{{样地号}}_{{时间}}")
+        exported = self.client.get(f"/api/projects/{project['id']}/export.xlsx")
+        self.assertEqual(exported.status_code, 200)
+        self.assertEqual(load_workbook(io.BytesIO(exported.data)).sheetnames[0],
+                         "高田乡-高田村-22-1-1")   # v1.8.11 导出命名：乡镇-村-林班号-小班号-样地号
+        exported.close()
 
     # ── 多块样地（v1.4）────────────────────────────────────
     def test_multiple_plots_are_independent(self):
@@ -1538,7 +1545,8 @@ class ExportTests(unittest.TestCase):
         self.schema = parsed["schema"]
         self.subs = [{
             "source_row": 1,
-            "fields": {"number": "XP-01", "village": "弥勒村", "area": 220.72,
+            "fields": {"township": "平甸乡", "village": "弥勒村", "compartment": "5",
+                       "number": "XP-01", "area": 220.72,
                        "composition": "9云南松1其他阔叶", "canopy": 0.8,
                        "avg_dbh": 17.2, "avg_height": 10, "cut_method": "生长伐"},
             "species": [{"name": "云南松", "coefficient": 9.0},
@@ -1551,7 +1559,8 @@ class ExportTests(unittest.TestCase):
             "photo_count": 3,
         }, {
             "source_row": 2,
-            "fields": {"number": "XP-01"},      # 重名小班 + 同样地号 → sheet 名必须去重
+            "fields": {"township": "平甸乡", "village": "弥勒村", "compartment": "5",
+                       "number": "XP-01"},      # 四段全同 + 同样地号 → sheet 名必须去重
             "species": [{"name": "云南松", "coefficient": 10.0}],
             "plot_no": "1",
             "survey": {}, "track": [], "photo_count": 0,
@@ -1561,8 +1570,8 @@ class ExportTests(unittest.TestCase):
         buffer, count = build_project_workbook("设计总表.xlsx", self.schema, self.subs)
         self.assertEqual(count, 2)
         wb = load_workbook(buffer)
-        self.assertEqual(wb.sheetnames, ["XP-01-1", "XP-01-1(2)"])
-        ws = wb["XP-01-1"]
+        self.assertEqual(wb.sheetnames, ["平甸乡-弥勒村-5-XP-01-1", "平甸乡-弥勒村-5-XP-01-1(2)"])
+        ws = wb["平甸乡-弥勒村-5-XP-01-1"]
         values = [cell for row in ws.iter_rows(values_only=True) for cell in row if cell is not None]
         self.assertIn("小班号", values)
         self.assertIn("弥勒村", values)
@@ -1599,14 +1608,15 @@ class ExportTests(unittest.TestCase):
         buffer, count = build_project_workbook("设计总表.xlsx", self.schema, [base, second])
         self.assertEqual(count, 2)
         wb = load_workbook(buffer)
-        self.assertEqual(wb.sheetnames, ["XP-01-1", "XP-01-2"])
-        values = [cell for row in wb["XP-01-2"].iter_rows(values_only=True) for cell in row if cell is not None]
+        self.assertEqual(wb.sheetnames, ["平甸乡-弥勒村-5-XP-01-1", "平甸乡-弥勒村-5-XP-01-2"])
+        values = [cell for row in wb["平甸乡-弥勒村-5-XP-01-2"].iter_rows(values_only=True)
+                  for cell in row if cell is not None]
         self.assertIn("2", values)
         self.assertIn(5, values)        # 第二块样地 5 株，不串第一块的 4 株
 
     def test_unsurveyed_plot_is_explicit(self):
         buffer, _ = build_project_workbook("设计总表.xlsx", self.schema, self.subs)
-        ws = load_workbook(buffer)["XP-01-1(2)"]
+        ws = load_workbook(buffer)["平甸乡-弥勒村-5-XP-01-1(2)"]
         texts = [cell for row in ws.iter_rows(values_only=True) for cell in row if isinstance(cell, str)]
         self.assertIn("本样地尚未录入调查数据", texts)
 

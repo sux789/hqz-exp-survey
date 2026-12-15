@@ -50,9 +50,16 @@ def sort_key(sheet):
 
 
 def _sheet_name(fields, plot_no, source_row, used):
-    """sheet 名：小班号-样地号；非法字符去掉，31 字截断，重名加序号。"""
-    number = str(fields.get("number") or "").strip() or f"小班{source_row}"
-    raw = f"{number}-{plot_no}" if plot_no else number
+    """sheet 名：乡镇-村-林班号-小班号-样地号（v1.8.11）；缺段跳过，非法字符去掉，31 字截断，重名加序号。
+
+    老表没有乡镇/林班号列时自然退成「村-小班号-样地号」或「小班号-样地号」，与旧版兼容。
+    """
+    labels = [str(fields.get(key) or "").strip()
+              for key in ("township", "village", "compartment", "number")]
+    labels = [item for item in labels if item] or [f"小班{source_row}"]
+    if plot_no is not None and str(plot_no).strip():
+        labels.append(str(plot_no).strip())
+    raw = "-".join(labels)
     clean = "".join("_" if ch in BAD_SHEET_CHARS else ch for ch in raw)[:31].strip() or f"小班{source_row}"
     name = clean
     index = 2

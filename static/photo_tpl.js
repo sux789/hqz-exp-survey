@@ -5,8 +5,8 @@
  *
  * 背景（doc/010）：照片不再上传服务器，改为写入手机系统相册
  *   Pictures/{目录}/{文件名}.jpg
- * 目录与文件名都由「程序参数」sheet 的模板决定，占位符六个（param_parser 已校验）：
- *   {{项目名称}} {{说明}} {{林班号}} {{小班号}} {{样地号}} {{时间}}
+ * 目录与文件名都由「程序参数」sheet 的模板决定，占位符九个（param_parser 已校验）：
+ *   {{项目名称}} {{说明}} {{乡镇}} {{村}}（{{村委会}} 同义）{{林班号}} {{小班号}} {{样地号}} {{时间}}
  * 项目名称留空时用 App 名兜底 —— 兜底值只在这里出现一处，别在调用方再写一遍。
  */
 (function (global) {
@@ -53,6 +53,9 @@
     return {
       项目名称: text(p.项目名称) || APP_NAME,
       说明: text(p.说明),
+      乡镇: text(info && info.township),
+      村: text(info && info.village),
+      村委会: text(info && info.village),
       林班号: text(info && info.compartment),
       小班号: text(info && info.number),
       样地号: text(info && info.plotNo),

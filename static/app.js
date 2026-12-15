@@ -442,6 +442,8 @@ function applyParamsToDetail() {
   $('#toolsGrid').classList.toggle('single', !hasPhoto || !hasTrack);
   if (hasPhoto) {
     const ctx = PhotoTpl.context(params, {
+      township: state.detail?.fields?.township,
+      village: state.detail?.fields?.village,
       compartment: state.detail?.fields?.compartment,
       number: state.detail?.fields?.number,
       plotNo: plot?.plot_no,
@@ -1113,6 +1115,8 @@ async function handlePhoto(file) {
       ? `${meta.lat.toFixed(5)}, ${meta.lng.toFixed(5)}`
       : await currentCoordinates();
     const ctx = PhotoTpl.context(params, {
+      township: state.detail.fields.township,
+      village: state.detail.fields.village,
       compartment: state.detail.fields.compartment,
       number: state.detail.fields.number,
       plotNo: plot.plot_no,
