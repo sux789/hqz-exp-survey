@@ -1466,7 +1466,9 @@ async function handleRoute() {
   clearTimeout(state.saveTimer);
   const hash = location.hash || '#/';
   const projectMatch = hash.match(/^#\/project\/([a-f0-9]+)$/);
-  const subMatch = hash.match(/^#\/sub\/(\d+)(?:\/(\d+))?$/);
+  // 样地号可以是负数：离线新增的样地在同步前用负数临时 id（见 repo.js nextTempPlotId），
+  // 正则不接受负数的话，＋新增样地或点临时样地会掉回项目列表，进不了调查表
+  const subMatch = hash.match(/^#\/sub\/(\d+)(?:\/(-?\d+))?$/);
   if (subMatch) await loadDetail(subMatch[1], subMatch[2]);
   else if (projectMatch) await loadProject(projectMatch[1]);
   else await loadProjects();

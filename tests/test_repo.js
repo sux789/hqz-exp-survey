@@ -6,6 +6,7 @@
  * 在线复核、幂等头、丢弃操作。不追求替身与真 IndexedDB 完全一致。
  */
 const path = require('path');
+const fs = require('node:fs');
 
 const REPO = path.resolve(__dirname, '../static/repo.js');
 const CORE = require('../static/offline_core.js');
@@ -371,6 +372,57 @@ function outbox(store) {
     ok('G3 会话失效时退出离线态且保留改动',
       state.offline === false && state.lastErrorKind === 'auth'
       && !calls.some((call) => call.method === 'PUT') && outbox(store).length === 1);
+  }
+
+  console.log('\n=== H. 路由给的字符串 id（#/sub/11、data-sub-id） ===');
+  {
+    const { repo, store } = await fresh();
+    makeFetch({ 'GET /api/me': { network: true } });
+    await repo.checkAuth();
+    let detail = null;
+    let error = '';
+    try { detail = await repo.getDetail(String(SUB_ID)); } catch (e) { error = e.message; }
+    ok('H1 离线用字符串小班 id 也能打开本机包',
+      !!detail && detail.id === SUB_ID && !!detail.schema, error);
+    let added = null;
+    error = '';
+    try { added = await repo.addPlot(String(SUB_ID), '3'); } catch (e) { error = e.message; }
+    ok('H2 离线用字符串小班 id 也能新增样地', !!added && added.plot.id < 0, error);
+    await repo.saveSurvey(String(SUB_ID), '1', survey(5));
+    const op = outbox(store)[outbox(store).length - 1];
+    ok('H3 待同步键统一用数字 id（不会和数字入口撞成两条）',
+      op.subId === SUB_ID && op.plotId === 1 && op.key === `survey|${SUB_ID}|1`);
+  }
+  {
+    const { repo, store } = await fresh();
+    const calls = makeFetch({
+      'GET /api/me': { body: { user: 'worker' } },
+      [`GET /api/subcompartments/${SUB_ID}`]: {
+        body: {
+          id: SUB_ID, project_id: PROJECT_ID, revision: 9, fields: { number: 'XP-01' }, uid: 'XP-01',
+          species: [{ name: '云南松', coefficient: 9 }], slots: ['云南松', null, null],
+          slot_candidates: ['云南松', '其他阔叶'], slot_species: [],
+          schema: SCHEMA, params: PARAMS, plots: [makePlot(1, '1', 9)],
+        },
+      },
+    });
+    await repo.checkAuth();
+    await store.put('outbox', makeOp({ status: 'pending' }));
+    const detail = await repo.getDetail(String(SUB_ID));
+    ok('H4 有未同步改动时字符串 id 也不会被服务器版本覆盖',
+      detail.plots[0].revision === 1
+      && !calls.some((call) => call.method === 'GET' && call.url.includes('/api/subcompartments/')));
+  }
+
+  console.log('\n=== I. 路由与仓库层的 id 约定 ===');
+  {
+    const appSource = fs.readFileSync(path.resolve(__dirname, '../static/app.js'), 'utf8');
+    const literal = (appSource.match(/const subMatch = hash\.match\((\/.*\/)\);/) || [])[1];
+    const regex = literal ? new Function(`return ${literal}`)() : null;
+    ok('I1 路由接受负数临时样地号（离线新增的样地）',
+      !!regex && regex.test('#/sub/4397') && regex.test('#/sub/4397/3714') && regex.test('#/sub/4397/-2'));
+    ok('I2 路由不接受非法小班号',
+      !!regex && !regex.test('#/sub/abc') && !regex.test('#/sub/4397/1/2'));
   }
 
   console.log(`\n通过 ${pass} / 失败 ${fail}`);

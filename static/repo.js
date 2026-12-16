@@ -25,6 +25,15 @@
     return node ? String(node.content || '').trim() : '';
   }
 
+  /* 小班号 / 样地号进仓库层先统一成数字：路由与 dataset 给的是字符串
+   * （#/sub/4397、data-sub-id），服务器和 IndexedDB 键是数字。混用会让 get 落空
+   * （离线点不开小班）、让 op.subId 比不相等（有未同步改动却被服务器版本覆盖）。 */
+  function numId(value) {
+    if (typeof value === 'number') return value;
+    if (typeof value === 'string' && /^-?\d+$/.test(value)) return Number(value);
+    return value;
+  }
+
   const BASE = readMeta('exp-base').replace(/\/+$/, '');
   const CLIENT_VERSION = readMeta('exp-version') || '';
 
@@ -785,6 +794,7 @@
   }
 
   async function getDetail(subId) {
+    subId = numId(subId);
     if (!S.available) return httpJson('GET', `/api/subcompartments/${subId}`);
     const sub = await STORE.get('subs', subId);
     const project = sub ? await STORE.get('projects', sub.project_id) : null;
@@ -817,6 +827,8 @@
   /* ── 写入 ────────────────────────────────────────────────── */
 
   async function saveSurvey(subId, plotId, survey) {
+    subId = numId(subId);
+    plotId = numId(plotId);
     if (!S.available) {
       const data = await httpJson('PUT', `/api/subcompartments/${subId}/plots/${plotId}/survey`, { body: survey });
       return { ...data, queued: false };
@@ -857,6 +869,8 @@
   }
 
   async function saveTrack(subId, plotId, points) {
+    subId = numId(subId);
+    plotId = numId(plotId);
     if (!S.available) {
       const data = await httpJson('PUT', `/api/subcompartments/${subId}/plots/${plotId}/track`, { body: { points } });
       return { ...data, queued: false };
@@ -894,6 +908,7 @@
   }
 
   async function saveSlots(subId, slots) {
+    subId = numId(subId);
     if (!S.available) {
       return httpJson('PUT', `/api/subcompartments/${subId}/slots`, { body: { slots } });
     }
@@ -933,6 +948,7 @@
   }
 
   async function addPlot(subId, plotNo) {
+    subId = numId(subId);
     if (!S.available) {
       const body = plotNo != null && plotNo !== '' ? { plot_no: plotNo } : {};
       return httpJson('POST', `/api/subcompartments/${subId}/plots`, { body });
@@ -982,6 +998,8 @@
   }
 
   async function renamePlot(subId, plotId, plotNo) {
+    subId = numId(subId);
+    plotId = numId(plotId);
     if (!S.available) {
       return httpJson('PATCH', `/api/subcompartments/${subId}/plots/${plotId}`, { body: { plot_no: plotNo } });
     }
@@ -1034,6 +1052,8 @@
   }
 
   async function deletePlot(subId, plotId) {
+    subId = numId(subId);
+    plotId = numId(plotId);
     if (!S.available) {
       return httpJson('DELETE', `/api/subcompartments/${subId}/plots/${plotId}`);
     }
