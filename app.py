@@ -131,7 +131,7 @@ MIGRATIONS = (
 # 静态资源版本：每次发版递增，模板把它拼到 ?v= 上。
 # 原因：Capacitor WebView 会把 app.js 缓存到本地，HTML 改了但 JS 还是旧的 →
 # 旧页面继续 POST 已删除的 /api/login，拿到 404 HTML 就报 "is not valid JSON"。
-ASSET_VERSION = "v1.9.0"
+ASSET_VERSION = "v1.9.1"
 
 
 def parse_blob(filename, blob):
@@ -802,6 +802,17 @@ def create_app(prefix="", test_config=None):
     @auth.login_required
     def index():
         return render_template("index.html", base=prefix, asset_version=ASSET_VERSION)
+
+    @bp.get("/sw.js")
+    def service_worker():
+        # 浏览器离线外壳。脚本路径决定作用域（/exp-survey/sw.js → /exp-survey/），
+        # 版本号随 ASSET_VERSION 注入：发版后浏览器才会装新 SW、换新缓存。
+        # 不挂登录校验：未登录时也要能装上，否则离线打开时连外壳都没有。
+        source = (_LOCAL_DIR / "static" / "sw.js").read_text(encoding="utf-8")
+        response = Response(source.replace("__ASSET_VERSION__", ASSET_VERSION),
+                            mimetype="application/javascript")
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @bp.get("/admin/")
     @auth.admin_required

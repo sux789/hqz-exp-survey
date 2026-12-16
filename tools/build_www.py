@@ -65,7 +65,8 @@ def main():
     shutil.copytree(
         ROOT / "static",
         target_static,
-        ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", "*.pyc"),
+        # sw.js 只给浏览器端用（版本号由 app.py 注入），内置页不注册 SW，不必打进包
+        ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", "*.pyc", "sw.js"),
     )
     (out / "index.html").write_text(html, encoding="utf-8")
 

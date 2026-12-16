@@ -40,8 +40,10 @@ jobs:
         run: |
           node --check static/app.js
           node --check static/repo.js
+          node --check static/sw.js
           node tests/test_offline_core.js
           node tests/test_repo.js
+          node tests/test_sw.js
 
       - name: 构建离线页面（www 静态资源）
         run: python3 tools/build_www.py

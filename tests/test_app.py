@@ -1536,6 +1536,16 @@ class GatewayMountTests(unittest.TestCase):
         self.assertEqual(js.headers["Cache-Control"], "public, max-age=604800")
         js.close()   # 释放静态文件句柄，避免 ResourceWarning 噪音
 
+    def test_service_worker_is_public_versioned_and_uncached(self):
+        # 离线外壳：未登录也要能装上（否则断网连页面都打不开），版本号随发版变
+        response = self.client.get("/sw.js", environ_overrides={"SCRIPT_NAME": "/exp-survey"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("javascript", response.headers["Content-Type"])
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        body = response.get_data(as_text=True)
+        self.assertIn(f"const VERSION = '{ASSET_VERSION}'", body)
+        self.assertNotIn("__ASSET_VERSION__", body)
+
 
 class ExportTests(unittest.TestCase):
     """全量导出：一个项目一个 xlsx，每个小班一张 sheet（C18）。"""

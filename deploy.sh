@@ -113,8 +113,9 @@ case "$loc" in
   *forest/login*) echo "  ✓ 登录跳转正常（统一账号）" ;;
   *) echo "  ✗ 未跳到 /forest/login，检查 secret_key / FOREST_DB" >&2; failed=1 ;;
 esac
-# 离线版依赖这三个脚本：少一个，登录页与离线录入就整体不可用（静默 404 最难查）
-for path in /api/me /static/repo.js /static/offline_core.js /static/offline_store.js /static/app.js /static/style.css; do
+# 离线版依赖这些脚本：少一个，登录页与离线录入就整体不可用（静默 404 最难查）；
+# /sw.js 决定浏览器断网能不能打开页面，同样必须 200
+for path in /api/me /sw.js /static/repo.js /static/offline_core.js /static/offline_store.js /static/app.js /static/style.css; do
   code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL$path")
   if [ "$code" = "200" ]; then
     echo "  ✓ $path → 200"

@@ -1851,7 +1851,31 @@ $('#logoutButton').addEventListener('click', async () => {
   else showLogin();
 });
 
+function registerOfflineShell() {
+  // 浏览器端断网能打开页面靠 Service Worker 缓存外壳；数据仍在 IndexedDB 里。
+  // APK 内置页（BASE 是绝对地址）自带全部资源，不需要也不应该注册。
+  if (!('serviceWorker' in navigator) || /^https?:\/\//i.test(BASE)) return;
+  navigator.serviceWorker.register(`${BASE}/sw.js`, { updateViaCache: 'none' })
+    .then((registration) => {
+      // 首次访问时 SW 还没接管页面，导航响应进不了缓存：让它自己补存一次外壳
+      const ensure = () => registration.active?.postMessage({ type: 'ENSURE_SHELL' });
+      if (registration.active) ensure();
+      else navigator.serviceWorker.ready.then(ensure);
+      // 装不上就当场说：等到野外断网才发现打不开就晚了
+      const installing = registration.installing;
+      if (installing) {
+        installing.addEventListener('statechange', () => {
+          if (installing.state === 'redundant' && !registration.active) {
+            toast('离线外壳安装失败：断网时可能打不开页面，请刷新重试', true);
+          }
+        });
+      }
+    })
+    .catch(() => toast('离线外壳注册失败：断网时可能打不开页面', true));
+}
+
 async function bootstrap() {
+  registerOfflineShell();
   if (!Repo) {
     // repo.js 没加载成功（脚本 404/被拦）：后面所有读写都依赖它，只能停在登录页说明
     showLogin();
@@ -1868,6 +1892,7 @@ async function bootstrap() {
     if (!auth.me) {
       showLogin(auth.login_url);
       if (auth.expired) toast(Repo.getState().authError || '离线登录已过期，请联网重新登录', true);
+      else if (auth.offline) toast('本机还没有验证过的登录身份：请联网登录一次，之后断网也能打开', true);
       return;
     }
     state.me = auth.me;
