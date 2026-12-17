@@ -872,7 +872,7 @@ def create_app(prefix="", test_config=None):
     @bp.post("/api/projects")
     @auth.login_required
     def upload_gone():
-        return jsonify(error="上传已迁移到管理员后台 /admin/，请让管理员操作"), 403
+        return jsonify(error=f"上传已迁移到管理员后台 {prefix}/admin/，请让管理员操作"), 403
 
     def project_detail_payload(db, project):
         rows = db.execute(

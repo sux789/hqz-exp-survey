@@ -34,7 +34,7 @@
     <span id="saveStatus" class="save-status hidden"></span>
     <button id="syncBadge" class="sync-badge hidden" type="button" title="点击立即同步"></button>
     <span id="currentUser" class="current-user hidden"></span>
-    <a id="adminLink" class="top-link hidden" href="admin/">管理</a>
+    <a id="adminLink" class="top-link hidden" href="{{ base }}/admin/">管理</a>
     <button id="logoutButton" class="top-link hidden" type="button">退出</button>
   </header>
   <div id="offlineBar" class="offline-bar hidden" role="status">
@@ -53,7 +53,7 @@
         </div>
       </div>
       <div id="adminTip" class="notice-card hidden">
-        调查项目由管理员统一上传与更新，如需新增或覆盖文件请到 <a href="admin/">管理后台</a>。
+        调查项目由管理员统一上传与更新，如需新增或覆盖文件请到 <a href="{{ base }}/admin/">管理后台</a>。
       </div>
       <div class="section-heading"><h2>项目文件</h2><span>文件名即项目名称</span></div>
       <div id="projectList" class="project-list"></div>

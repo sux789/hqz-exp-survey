@@ -1536,6 +1536,17 @@ class GatewayMountTests(unittest.TestCase):
         self.assertEqual(js.headers["Cache-Control"], "public, max-age=604800")
         js.close()   # 释放静态文件句柄，避免 ResourceWarning 噪音
 
+    def test_admin_links_keep_prefix_without_trailing_slash(self):
+        """从 /exp-survey（无尾斜杠）进入时，相对路径 admin/ 会被浏览器解析成 /admin/（门户后台），必须带前缀。"""
+        with self.client.session_transaction() as session:
+            session["user_id"] = 1
+        html = self.client.get("/", environ_overrides={"SCRIPT_NAME": "/exp-survey"}).get_data(as_text=True)
+        self.assertIn('href="/exp-survey/admin/"', html)
+        self.assertNotIn('href="admin/"', html)
+        admin = self.client.get("/admin/", environ_overrides={"SCRIPT_NAME": "/exp-survey"}).get_data(as_text=True)
+        self.assertIn('href="/exp-survey/"', admin)
+        self.assertIn('href="/forest/admin/"', admin)
+
     def test_service_worker_is_public_versioned_and_uncached(self):
         # 离线外壳：未登录也要能装上（否则断网连页面都打不开），版本号随发版变
         response = self.client.get("/sw.js", environ_overrides={"SCRIPT_NAME": "/exp-survey"})

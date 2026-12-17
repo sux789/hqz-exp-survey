@@ -16,7 +16,7 @@
     </div>
     <span class="spacer"></span>
     <span id="currentUser" class="current-user">{{ user }}{% if is_admin %} · 管理员{% endif %}</span>
-    <a class="top-link" href="../">返回 App</a>
+    <a class="top-link" href="{{ base }}/">返回 App</a>
     <button id="logoutButton" class="top-link" type="button">退出</button>
   </header>
 
@@ -77,7 +77,7 @@
           <p>本应用使用森林门户统一账号，账号、密码、启用与过期都在门户后台维护，这里不再单独建号。</p></div>
       </div>
       <div class="button-row">
-        <a class="button secondary" href="/admin" target="_blank" rel="noopener">打开门户账号管理</a>
+        <a class="button secondary" href="/forest/admin/" target="_blank" rel="noopener">打开门户账号管理</a>
         <span class="inline-status">覆盖口径：管理员可覆盖任何人，其他人只能覆盖自己上传的项目。</span>
       </div>
     </section>
