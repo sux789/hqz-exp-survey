@@ -44,6 +44,12 @@
     return typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_NUM;
   }
 
+  /** 树高精度（v1.9.3）：调查页树高只保留 1 位小数，输入即四舍五入（3.55 → 3.6）。
+   *  用 `${value}e1` 避免 3.55*10=35.499999… 的浮点误差把 3.55 舍成 3.5。 */
+  function roundHeight(value) {
+    return Math.round(Number(`${value}e1`)) / 10;
+  }
+
   /** 本地入口校验；返回 null 表示通过，否则返回给用户看的中文错误（服务端仍会再审一次）。 */
   function validateSurvey(survey, schema) {
     if (!survey || typeof survey !== 'object' || Array.isArray(survey)) return '调查数据格式不正确';
@@ -69,6 +75,9 @@
         if (values.height !== null && values.height !== undefined && values.height !== '') {
           const height = Number(values.height);
           if (badNumber(height)) return `${name} ${dbh}cm 树高必须在 0 到 ${MAX_NUM} 之间`;
+          if (Math.abs(height * 10 - Math.round(height * 10)) > 1e-9) {
+            return `${name} ${dbh}cm 树高最多保留 1 位小数`;
+          }
         }
         const count = values.count == null || values.count === '' ? 0 : values.count;
         if (typeof count !== 'number' || !Number.isFinite(count) || count < 0 || count > MAX_NUM
@@ -213,6 +222,7 @@
     cleanPlotNo,
     nextPlotNo,
     validateSurvey,
+    roundHeight,
     validateSlots,
     applySlots,
     surveyFilled,

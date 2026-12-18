@@ -39,6 +39,10 @@ ok('B5 株数不能为负', /整数/.test(C.validateSurvey({ trees: {}, cut: { 6
 ok('B6 树高可为空', C.validateSurvey({ trees: { 云南松: { 6: { height: null, count: 0 } } }, cut: {} }, schema) === null);
 ok('B7 树高非数字报错', /树高/.test(C.validateSurvey({ trees: { 云南松: { 6: { height: 'abc', count: 0 } } }, cut: {} }, schema)));
 ok('B8 缺 trees/cut 报错', /格式不正确/.test(C.validateSurvey({ trees: null, cut: {} }, schema)));
+ok('B9 树高 1 位小数通过', C.validateSurvey({ trees: { 云南松: { 6: { height: 3.5, count: 1 } } }, cut: {} }, schema) === null);
+ok('B10 树高超过 1 位小数报错', /1 位小数/.test(C.validateSurvey({ trees: { 云南松: { 6: { height: 3.55, count: 1 } } }, cut: {} }, schema)));
+ok('B11 树高四舍五入（3.55→3.6 / 3.44→3.4 / 8→8）',
+  C.roundHeight(3.55) === 3.6 && C.roundHeight(3.44) === 3.4 && C.roundHeight(8) === 8);
 
 console.log('\n=== C. 槽位 ===');
 ok('C1 合法槽位（含空槽）', JSON.stringify(C.validateSlots([null, '其他阔叶', '云南松'], ['云南松', '其他阔叶'])) === JSON.stringify([null, '其他阔叶', '云南松']));

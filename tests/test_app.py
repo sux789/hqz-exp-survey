@@ -1187,6 +1187,22 @@ class ApiTests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 400)
 
+    def test_height_allows_at_most_one_decimal(self):
+        """v1.9.3：调查页树高最多 1 位小数——3.5 可存，3.55 服务端拒收（不静默改值）。"""
+        sub_id = self.first_sub()
+        plot_id = self.client.get(f"/api/subcompartments/{sub_id}").get_json()["plots"][0]["id"]
+        url = f"/api/subcompartments/{sub_id}/plots/{plot_id}/survey"
+        bad = self.client.put(url, json={
+            "trees": {"云南松": {"6": {"height": 3.55, "count": 1}}}, "cut": {},
+        })
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("1 位小数", bad.get_json()["error"])
+        good = self.client.put(url, json={
+            "trees": {"云南松": {"6": {"height": 3.5, "count": 1}}}, "cut": {},
+        })
+        self.assertEqual(good.status_code, 200)
+        self.assertEqual(good.get_json()["survey"]["trees"]["云南松"]["6"]["height"], 3.5)
+
     # ── 覆盖更新 ────────────────────────────────────────────
     def test_update_keeps_survey_and_requires_name_confirm(self):
         sub_id = self.first_sub()

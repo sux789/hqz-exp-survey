@@ -526,7 +526,9 @@ function renderSurveyTable() {
     names.forEach((name) => {
       if (!name) { html += '<td class="slot-empty">—</td><td class="slot-empty">—</td>'; return; }
       const values = survey.trees[name]?.[dbh] || { height: null, count: 0 };
-      html += `<td><input class="survey-input" type="number" min="0" step="0.1" inputmode="decimal" value="${values.height ?? ''}" data-type="height" data-species="${escapeHtml(name)}" data-dbh="${dbh}" aria-label="${escapeHtml(name)} ${dbh}厘米树高"></td>`;
+      // 树高固定显示 1 位小数（v1.9.3）：null/未填留空，8 → 8.0
+      const height = values.height === null || values.height === undefined ? '' : Number(values.height).toFixed(1);
+      html += `<td><input class="survey-input" type="number" min="0" step="0.1" inputmode="decimal" value="${height}" data-type="height" data-species="${escapeHtml(name)}" data-dbh="${dbh}" aria-label="${escapeHtml(name)} ${dbh}厘米树高"></td>`;
       html += `<td>${countControl('count', name, dbh, values.count)}</td>`;
     });
     html += `<td class="cut-cell">${countControl('cut', null, dbh, survey.cut?.[dbh])}</td><td class="calc-cell cut-cell" id="cut-volume-${dbh}">0.000</td>`;
@@ -828,7 +830,9 @@ function updateSurveyInput(input) {
     if (!survey.trees[species][dbh]) survey.trees[species][dbh] = { height: null, count: 0 };
     survey.trees[species][dbh].count = value;
   } else {
-    const value = input.value === '' ? null : Math.max(0, Number(input.value) || 0);
+    // 树高保留 1 位小数（v1.9.3）：输入超出 1 位即四舍五入（3.55 → 3.6），与离线/服务端校验同口径
+    const raw = input.value === '' ? null : Math.max(0, Number(input.value) || 0);
+    const value = raw === null ? null : OfflineCore.roundHeight(raw);
     input.value = value ?? '';
     if (!survey.trees[species]) survey.trees[species] = {};
     if (!survey.trees[species][dbh]) survey.trees[species][dbh] = { height: null, count: 0 };
@@ -1507,6 +1511,12 @@ $('#surveyTable').addEventListener('input', (event) => {
   if (event.target.classList.contains('survey-input')) updateSurveyInput(event.target);
 });
 $('#surveyTable').addEventListener('change', (event) => {
+  const input = event.target;
+  // 失焦/回车后把树高补齐成 1 位小数（8 → 8.0）；输入过程中不补，避免打断「8.5」的连续输入
+  if (input.classList.contains('survey-input') && input.dataset.type === 'height') {
+    const raw = input.value === '' ? null : Math.max(0, Number(input.value) || 0);
+    input.value = raw === null ? '' : OfflineCore.roundHeight(raw).toFixed(1);
+  }
   const select = event.target.closest('.slot-select');
   if (select) changeSlot(Number(select.dataset.slot), select.value);
 });

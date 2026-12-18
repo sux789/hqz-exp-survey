@@ -20,7 +20,7 @@
 | C13 | **材积公式以样地表为准**：固定胸径、a/b/c、取整位数、采伐公式、每公顷系数；未知树种不得静默套用（「树种公式代用」显式声明才借，默认借「其他阔叶」并记 borrowed_from） | 应用 v1.0 | — |
 | C14 | **上传/覆盖只走 `/admin/`**：所有 `/admin/api/*` 必须 `@admin_required`；覆盖需服务端校验 `uploader==当前用户 或 is_owner` 且 `confirm` 等于当前文件名；App `POST /api/projects` 永久 403 | 应用 v1.1 | 反转 v1.0 |
 | C15 | **程序参数 sheet 是配置**：首个 sheet 恒为基础数据；未知/重复 key、全角分隔、非法值、越界、隐藏列不在表头均带行号报错；无参数表=v1.0 默认（轨迹默认关见 C17） | 应用 v1.1 | 默认值被 C17 反转 |
-| C16 | **登录态只读 forest-data**：`SECRET_KEY` 取门户 `.secret_key`，`SESSION_COOKIE_PATH="/"`，禁设 `APPLICATION_ROOT`、禁写 session；跳转用 `request.script_root` 不硬编码 `/`（防前缀 cookie 遮蔽串号）。守卫 `GatewayMountTests` | 应用 v1.2 | 反转 v1.1 |
+| C16 | **登录态只读 forest-data**：`SECRET_KEY` 取门户 `.secret_key`，`SESSION_COOKIE_PATH="/"`，禁设 `APPLICATION_ROOT`、禁写 session；跳转用 `request.script_root`（防 cookie 串号）。守卫 `GatewayMountTests` | 应用 v1.2 | 反转 v1.1 |
 | C17 | **轨迹默认关闭**：无参数表时「功能」默认只 `拍照`；轨迹开关只看「功能」（不加第二布尔键）；未开时 PUT /track 400、间隔不校验 | 应用 v1.3 | 反转 C15 |
 | C18 | **导出粒度**：~~一项目一 xlsx、小班一 sheet~~ → 由 C19 取代；材积口径必须复用 `calculations`，不得另算 | 应用 v1.3 | 被 C19 取代 |
 | C19 | **一个小班可多块样地**：调查/轨迹/照片挂 `plots`（`subcompartment_id+plot_no` 唯一），上传自带「样地 1」，删样地至少留一块；导出每样地一 sheet，名 `乡镇-村-林班号-小班号-样地号`（缺段跳过/非法字符清洗/重名(2)） | 应用 v1.4 | 反转 v1.3（C18） |
@@ -37,9 +37,10 @@
 | C28 | **林班号**：`fields.compartment` 取「林班号」列；`{{林班号}}` 可用于目录/文件名；水印「林班」在小班前一行、缺值不占行。doc/029 | v1.8.10 | — |
 | C29 | **离线写走 Repo**：本机校验→IndexedDB→Outbox→串行回放；`X-Client-Mutation-Id` 幂等、`X-Base-Revision` 409 由人二选一不静默覆盖；冲突/失败只挡同一小班-样地、被拒项可放弃、会话失效停回放保留 Outbox。doc/032/033 | v1.9.0 | — |
 | C30 | **操作日志**：actor 只认登录态；离线回放带 `client_at/device_id/mutation_id/source`；写日志失败不阻断；查询仅管理员。doc/032 | v1.9.0 | — |
-| C31 | **同步版本**：三表 revision 每写 +1，**项目 revision 只随结构变**（仅上传/覆盖/隐藏/恢复，内容写只 bump 小班/样地，防全员重下整包）；写响应带 `sub_revision/project_revision`；snapshot 隐藏项目按不存在(C25)；`client_mutations` 同 id 回原响应。doc/032/033 | v1.9.0 | — |
+| C31 | **同步版本**：三表 revision 每写 +1，**项目 revision 只随结构变**（上传/覆盖/隐藏/恢复；内容写只 bump 小班/样地，防全员重下）；写响应带 `sub_revision/project_revision`；snapshot 隐藏项目按不存在(C25)；`client_mutations` 同 id 回原响应。doc/032/033 | v1.9.0 | — |
 | C32 | **离线前端**：`www/` 由 `tools/build_www.py` 生成不手改；APK 无 `server.url`；登录 `from_app=1` 回跳 `https://localhost/index.html`。doc/032 | v1.9.0 | — |
 | C33 | **离线降级**：离线/待同步禁 Excel 导出；GPX 前端生成、无瓦片仍画轨迹；离线登录 14 天缓存身份（不存密码/不写 session）；IDB 不可用退回在线。doc/032 | v1.9.0 | — |
 | C34 | **部署可回滚可验证**：未提交改动即中止（`ALLOW_DIRTY=1`）；备份=`sqlite3 .backup`(C24)+photos/uploads；重载后校验登录跳转、`/api/me`、离线三脚本全 200，失败 `exit 1` 打印备份路径。doc/033 | v1.9.0 | — |
-| C35 | **浏览器离线外壳**：`static/sw.js` 只缓存页面外壳（应用根 HTML + 页面引用的静态资源），接口/照片/后台/门户/外域不缓存；导航 network-first+3s 回退缓存；内置页不注册。守卫 `tests/test_sw.js`。doc/034 | v1.9.1 | 反转 doc/031 |
+| C35 | **浏览器离线外壳**：`static/sw.js` 只缓存页面外壳（根 HTML+引用的静态资源），接口/照片/后台/门户/外域不缓存；导航 network-first+3s；内置页不注册。守卫 `tests/test_sw.js`。doc/034 | v1.9.1 | 反转 doc/031 |
 | C36 | **id 形态**：路由给字符串、服务器与 IDB 键是数字 → 仓库层入口 `numId()` 统一；路由样地号段接受负数临时 id。守卫 `tests/test_repo.js` H/I。doc/035 | v1.9.2 | — |
+| C37 | **树高 1 位小数**：调查页输入即 `roundHeight`（3.55→3.6），显示 `toFixed(1)`；离线/服务端拒收 >1 位。doc/037 | v1.9.3 | — |

@@ -131,7 +131,7 @@ MIGRATIONS = (
 # 静态资源版本：每次发版递增，模板把它拼到 ?v= 上。
 # 原因：Capacitor WebView 会把 app.js 缓存到本地，HTML 改了但 JS 还是旧的 →
 # 旧页面继续 POST 已删除的 /api/login，拿到 404 HTML 就报 "is not valid JSON"。
-ASSET_VERSION = "v1.9.2"
+ASSET_VERSION = "v1.9.3"
 
 
 def parse_blob(filename, blob):
@@ -1048,7 +1048,7 @@ def create_app(prefix="", test_config=None):
     def subcompartment_detail(sub_id):
         return jsonify(sub_detail(get_subcompartment(sub_id)))
 
-    def numeric(value, label, integer=False):
+    def numeric(value, label, integer=False, decimals=None):
         if value is None or value == "":
             return 0 if integer else None
         if isinstance(value, bool):
@@ -1063,6 +1063,12 @@ def create_app(prefix="", test_config=None):
             if not result.is_integer():
                 raise WorkbookError(f"{label}必须是整数")
             return int(result)
+        if decimals is not None:
+            # v1.9.3：树高最多 1 位小数。不静默四舍五入——前端已按同一规则 round，
+            # 服务端仍拒收超精度值，避免绕过页面写进 3.55 这类「看着是 3.6、算材积用 3.55」的数据
+            scale = 10 ** decimals
+            if abs(result * scale - round(result * scale)) > 1e-9:
+                raise WorkbookError(f"{label}最多保留 {decimals} 位小数")
         return result
 
     # ── 样地：一个小班可以有多块样地（v1.4）──────────────────
@@ -1149,7 +1155,7 @@ def create_app(prefix="", test_config=None):
                 if not isinstance(values, dict):
                     raise WorkbookError(f"{name} {dbh}cm 数据格式不正确")
                 trees[name][dbh] = {
-                    "height": numeric(values.get("height"), f"{name} {dbh}cm 树高"),
+                    "height": numeric(values.get("height"), f"{name} {dbh}cm 树高", decimals=1),
                     "count": numeric(values.get("count"), f"{name} {dbh}cm 株数", integer=True),
                 }
         if set(raw_cut) - diameters:
